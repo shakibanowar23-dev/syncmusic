@@ -21,6 +21,7 @@ import android.view.TextureView
 import android.widget.FrameLayout
 import android.widget.TextView
 import com.anowar.syncmusic.ui.Theme
+import com.anowar.syncmusic.ui.applySystemBarInsets
 import com.anowar.syncmusic.ui.dp
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -71,6 +72,8 @@ class ScannerActivity : Activity() {
         }
         root.addView(cancel, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        // Hint below the status bar, Cancel above the navigation bar.
+        applySystemBarInsets(root)
         setContentView(root)
 
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
