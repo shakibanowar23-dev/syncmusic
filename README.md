@@ -45,7 +45,11 @@ No internet, no accounts, no servers. Works with a phone hotspot or home Wi-Fi.
   drift by nudging playback speed (0.99×/1.01×) or seeking if far off.
 - Plain Android Views UI with custom animated views (radar, equalizer),
   MediaPlayer playback, foreground service so music continues with screen off.
-- English UI, dark theme, minSdk 26, targetSdk 35.
+- English UI, light neumorphism (soft UI) design: off-white background, soft-shadow
+  rounded cards, colourful gradient tiles with soft coloured glows, bottom
+  navigation bar (Home / Party / Player / Lyrics) with swipe/slide pages —
+  no long scrolling. minSdk 26, targetSdk 35.
+- Version 0.3.0: page-based UI redesign with bottom navigation.
 
 ## Build
 
@@ -76,3 +80,16 @@ SyncMusic collects no data and talks to no internet servers. See
 
 MIT — see [LICENSE](LICENSE). *(Draft choice by the maintainer's assistant;
 confirm before publishing.)*
+
+## Version 0.4.0
+- Stutter fix: song fully downloads + loads on every phone before Play
+  (host waits for everyone Ready, or forces play), gentle inaudible drift
+  correction, seek-complete start, 2.5s scheduled pre-roll so all phones
+  start the same second. "In sync ✓" status on the Player page.
+- Amplifier (Sound Amplifier style, per phone): sound boost up to +15 dB,
+  bass/treble fine-tuning, surround, presets Normal/Concert/Conversation/
+  Bass/Clear/Party Loud.
+- Max performance: low-latency Wi-Fi lock, 5 GHz hotspot tip, BLE high
+  TX power + low-latency scan/advertise on all PHYs, large socket buffers.
+- Media notification (song, Play/Pause for host, Leave), true background
+  playback (foreground mediaPlayback service), home-screen widget.
