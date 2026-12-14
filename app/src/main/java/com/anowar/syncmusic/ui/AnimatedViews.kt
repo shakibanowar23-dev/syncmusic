@@ -70,7 +70,14 @@ class EqualizerView(context: Context) : View(context) {
             duration = 900
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
-            addUpdateListener { phase = it.animatedValue as Float; invalidate() }
+            // ~12fps is plenty for bars; full-rate invalidate stole CPU
+            // from audio decoding on low-end phones.
+            var lastDraw = 0L
+            addUpdateListener {
+                phase = it.animatedValue as Float
+                val now = System.currentTimeMillis()
+                if (now - lastDraw >= 80) { lastDraw = now; invalidate() }
+            }
             start()
         }
     }
