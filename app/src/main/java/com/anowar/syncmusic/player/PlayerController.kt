@@ -16,6 +16,7 @@ class PlayerController(private val context: Context? = null) {
     var prepared: Boolean = false; private set
     var durationMs: Long = 0; private set
     var onCompletion: (() -> Unit)? = null
+    var onSessionReady: ((Int) -> Unit)? = null
 
     /**
      * Async prepare (sync prepare() on the UI thread could freeze/ANR the app
@@ -41,8 +42,27 @@ class PlayerController(private val context: Context? = null) {
             p.setOnPreparedListener {
                 if (mp === p) {
                     durationMs = p.duration.toLong()
-                    prepared = true
-                    onReady(true)
+                    // Prime the decoder: seek to 0 and only report ready
+                    // after the seek completes, so the first start is
+                    // instant instead of stuttering while buffering.
+                    var primed = false
+                    p.setOnSeekCompleteListener {
+                        if (mp === p && !primed) {
+                            primed = true
+                            prepared = true
+                            try { onSessionReady?.invoke(p.audioSessionId) } catch (e: Exception) {}
+                            onReady(true)
+                        }
+                    }
+                    try { p.seekTo(0) } catch (e: Exception) {
+                        prepared = true; onReady(true)
+                    }
+                    // Safety: never hang READY if seek-complete never fires.
+                    handler.postDelayed({
+                        if (mp === p && !primed) {
+                            primed = true; prepared = true; onReady(true)
+                        }
+                    }, 1500)
                 }
             }
             mp = p
@@ -56,21 +76,34 @@ class PlayerController(private val context: Context? = null) {
     val positionMs: Long get() = try { mp?.currentPosition?.toLong() ?: 0 } catch (e: Exception) { 0 }
     val isPlaying: Boolean get() = try { mp?.isPlaying == true } catch (e: Exception) { false }
 
-    /** Start at a local wall-clock time at the given position. */
+    /**
+     * Start at a local wall-clock time at the given position.
+     * Waits for seek-complete before starting: calling start() right after
+     * seekTo() made playback begin, then jump when the seek landed —
+     * a clear stutter, worst for late joiners.
+     */
     fun playAt(localStartTimeMs: Long, positionMs: Long) {
         val p = mp ?: return
+        if (!prepared) return
         handler.removeCallbacksAndMessages(null)
-        val delay = localStartTimeMs - System.currentTimeMillis()
+        var started = false
+        fun startNow() {
+            if (started || mp !== p) return
+            started = true
+            try { if (!p.isPlaying) p.start() } catch (e: Exception) {}
+        }
+        p.setOnSeekCompleteListener {
+            if (mp !== p || started) return@setOnSeekCompleteListener
+            val delay = localStartTimeMs - System.currentTimeMillis()
+            if (delay > 20) handler.postDelayed({ startNow() }, delay) else startNow()
+        }
         try {
-            if (delay > 30) {
-                p.seekTo(positionMs.toInt().coerceAtLeast(0))
-                handler.postDelayed({ try { p.start() } catch (e: Exception) {} }, delay)
-            } else {
-                // Already late: jump to where we should be and start now.
-                p.seekTo((positionMs - delay).toInt().coerceAtLeast(0))
-                p.start()
-            }
-        } catch (e: Exception) { }
+            val delay = localStartTimeMs - System.currentTimeMillis()
+            val target = if (delay > 20) positionMs else positionMs - delay
+            p.seekTo(target.toInt().coerceAtLeast(0))
+            // Safety net if seek-complete never fires.
+            handler.postDelayed({ startNow() }, maxOf(delay, 0L) + 1200)
+        } catch (e: Exception) { startNow() }
     }
 
     fun pauseAt(localTimeMs: Long) {
@@ -97,7 +130,9 @@ class PlayerController(private val context: Context? = null) {
         if (kotlin.math.abs(speed - currentSpeed) < 0.001f) return
         currentSpeed = speed
         try {
-            val params = PlaybackParams().setSpeed(speed)
+            // Varispeed (pitch follows speed): at ±0.5% inaudible, and
+            // avoids time-stretch resampling glitches on low-end phones.
+            val params = PlaybackParams().setSpeed(speed).setPitch(speed)
             p.playbackParams = params
         } catch (e: Exception) { }
     }

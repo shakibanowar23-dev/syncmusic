@@ -57,7 +57,7 @@ class ScannerActivity : Activity() {
         val hint = TextView(this).apply {
             text = "📷  Point the camera at the Host's QR code"
             textSize = 18f; setTextColor(Theme.TEXT); gravity = Gravity.CENTER
-            setBackgroundColor(0xAA101418.toInt())
+            setBackgroundColor(0xCCF8FAFC.toInt())
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         root.addView(hint, FrameLayout.LayoutParams(

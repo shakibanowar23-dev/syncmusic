@@ -212,7 +212,7 @@ class BleHelper(context: Context) {
         val payload = pendingPayload ?: return false
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH) // max range/speed for discovery
             .setConnectable(false) // scannable, not connectable: discovery only
             .setTimeout(0) // advertise until stopped
             .build()
@@ -308,6 +308,7 @@ class BleHelper(context: Context) {
             .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
             .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
             .setReportDelay(0)
+            .setLegacy(false) // listen on all PHYs incl. 2M where supported
             .build()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {

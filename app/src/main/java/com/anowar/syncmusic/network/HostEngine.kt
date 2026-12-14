@@ -138,6 +138,13 @@ class HostEngine(
         clients.keys.count { slots[it - 1].status == SlotStatus.READY || slots[it - 1].status == SlotStatus.PLAYING }
     }
     fun clientCount(): Int = synchronized(clients) { clients.size }
+    /** Connected friends whose song is not fully loaded yet. */
+    fun loadingCount(): Int = synchronized(clients) {
+        clients.keys.count {
+            val s = slots[it - 1].status
+            s == SlotStatus.CONNECTED || s == SlotStatus.DOWNLOADING
+        }
+    }
 
     private fun notifySlots() {
         // Defensive copy so UI never sees half-mutated state.
@@ -173,6 +180,8 @@ class HostEngine(
     private fun handleConnection(socket: Socket) {
         try {
             socket.tcpNoDelay = true
+            socket.keepAlive = true
+            try { socket.trafficClass = 0x10 } catch (e: Exception) {} // IPTOS_LOWDELAY
             socket.soTimeout = 30000
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             val first = reader.readLine() ?: run { socket.close(); return }
@@ -277,9 +286,10 @@ class HostEngine(
             if (parts.size < 3 || parts[1] != sessionCode || meta == null || file == null || parts[2] != meta.sha256) {
                 socket.close(); return
             }
-            val out = socket.getOutputStream()
+            socket.sendBufferSize = 256 * 1024
+            val out = java.io.BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
             file.inputStream().use { input ->
-                val buf = ByteArray(64 * 1024)
+                val buf = ByteArray(256 * 1024)
                 while (true) {
                     val n = input.read(buf)
                     if (n < 0) break

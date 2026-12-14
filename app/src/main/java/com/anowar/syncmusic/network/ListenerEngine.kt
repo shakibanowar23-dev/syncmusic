@@ -25,6 +25,7 @@ interface ListenerCallbacks {
     fun onConnected(slot: Int)
     fun onFileReady(file: File, meta: FileMeta)
     fun onDownloadProgress(pct: Int)
+    fun onSongLoading(meta: FileMeta)
     fun onPlayAt(hostTimeMs: Long, positionMs: Long)
     fun onPauseAt(hostTimeMs: Long, positionMs: Long)
     fun onSeek(hostTimeMs: Long, positionMs: Long, playing: Boolean)
@@ -49,6 +50,7 @@ class ListenerEngine(
     @Volatile private var downloadingHash: String? = null
     @Volatile private var pendingMeta: FileMeta? = null
     @Volatile private var currentMeta: FileMeta? = null
+    @Volatile private var downloadAttempts = 0
     // Ordered single-thread writer (previously a new thread per message:
     // READY/DOWNLOADING/HEARTBEAT could arrive out of order).
     private val writeQueue = Executors.newSingleThreadExecutor()
@@ -92,6 +94,8 @@ class ListenerEngine(
             val s = Socket()
             s.connect(InetSocketAddress(hostIp, port), 6000)
             s.tcpNoDelay = true
+            s.keepAlive = true
+            try { s.trafficClass = 0x10 } catch (e: Exception) {}
             s.soTimeout = 30000
             socket = s
             val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
@@ -176,27 +180,36 @@ class ListenerEngine(
                 } catch (e: Exception) {
                     // timeout or transient — retry next round
                 }
-                Thread.sleep(if (clock.sampleCount() < 10) 200 else 1500)
+                Thread.sleep(if (clock.sampleCount() < 10) 200 else 3000)
             }
         } catch (e: Exception) { }
     }
 
     private fun handleFileMeta(meta: FileMeta) {
         currentMeta = meta
+        cb.onSongLoading(meta)
         if (downloadingHash == meta.sha256) return
         if (downloadingHash != null) { pendingMeta = meta; return }
-        val cached = File(cacheDir, "${meta.sha256}.audio")
-        if (cached.exists() && cached.length() == meta.size && NetUtil.sha256(cached) == meta.sha256) {
-            cb.onStatus("Song already here, no download needed ✓")
-            cb.onFileReady(cached, meta)
-            return
-        }
         downloadingHash = meta.sha256
+        // Everything (incl. cached-file hash check) off the control reader
+        // thread: hashing a big file there froze PLAY/PAUSE messages.
         thread(name = "listener-download") {
+            val cached = File(cacheDir, "${meta.sha256}.audio")
+            if (cached.exists() && cached.length() == meta.size && NetUtil.sha256(cached) == meta.sha256) {
+                downloadingHash = null
+                cb.onStatus("Song already here, no download needed ✓")
+                downloadAttempts = 0
+                cb.onDownloadProgress(100)
+                cb.onFileReady(cached, meta)
+                val next = pendingMeta; pendingMeta = null
+                if (next != null && running) handleFileMeta(next)
+                return@thread
+            }
             try {
                 cb.onStatus("Downloading song: ${meta.name}")
                 val tmp = File(cacheDir, "${meta.sha256}.part")
                 val s = Socket()
+                s.receiveBufferSize = 256 * 1024
                 s.connect(InetSocketAddress(hostIp, port), 6000)
                 val out = s.getOutputStream()
                 out.write("GETFILE $code ${meta.sha256}\n".toByteArray(Charsets.UTF_8))
@@ -205,17 +218,17 @@ class ListenerEngine(
                 var received = 0L
                 var lastPct = -1
                 tmp.outputStream().use { fos ->
-                    val buf = ByteArray(64 * 1024)
+                    val buf = ByteArray(256 * 1024)
                     while (received < meta.size) {
                         val n = input.read(buf, 0, minOf(buf.size.toLong(), meta.size - received).toInt())
                         if (n < 0) break
                         fos.write(buf, 0, n)
                         received += n
                         val pct = if (meta.size > 0) (received * 100 / meta.size).toInt() else 100
-                        if (pct != lastPct) {
+                        if (pct != lastPct && (pct >= 100 || pct >= lastPct + 2)) {
                             lastPct = pct
                             cb.onDownloadProgress(pct)
-                            send(Protocol.msg("DOWNLOADING").put("pct", pct))
+                            if (pct >= 100 || pct % 5 == 0) send(Protocol.msg("DOWNLOADING").put("pct", pct))
                         }
                     }
                 }
@@ -231,6 +244,13 @@ class ListenerEngine(
                 cb.onDownloadProgress(100)
                 cb.onFileReady(cached, meta)
             } catch (e: Exception) {
+                if (running && pendingMeta == null && downloadAttempts < 2) {
+                    downloadAttempts++
+                    // One automatic retry: hotspot hiccups are common and
+                    // a half-shared file must never reach the player.
+                    cb.onStatus("Download hiccup — retrying…")
+                    pendingMeta = meta // finally-block restarts the download
+                }
                 cb.onStatus("Download failed: ${e.message}")
             } finally {
                 downloadingHash = null
