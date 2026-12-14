@@ -42,12 +42,14 @@ import com.anowar.syncmusic.network.Protocol
 import com.anowar.syncmusic.player.AmpPresets
 import com.anowar.syncmusic.player.AmpSettings
 import com.anowar.syncmusic.player.Amplifier
+import com.anowar.syncmusic.player.AudioLatency
 import com.anowar.syncmusic.player.PlayerController
 import com.anowar.syncmusic.service.PartyState
 import com.anowar.syncmusic.service.PlaybackService
 import com.anowar.syncmusic.service.SyncWidgetProvider
 import com.anowar.syncmusic.sync.Drift
 import com.anowar.syncmusic.sync.DriftAction
+import com.anowar.syncmusic.sync.TimingBalance
 import com.anowar.syncmusic.ui.EqualizerView
 import com.anowar.syncmusic.ui.PageNav
 import com.anowar.syncmusic.ui.QrCode
@@ -85,6 +87,22 @@ class MainActivity : Activity() {
     private var cards: List<LyricCard> = emptyList()
     private var shownCardText: String? = null
     private var manualOffsetMs: Long = 0
+    // Timing balance: auto output-latency compensation (default ON) +
+    // manual early/late adjustment. See TimingBalance for sign rules.
+    private var autoBalance = true
+    @Volatile private var outputLatencyMs: Long = 50
+    @Volatile private var outputRouteName: String = "Speaker"
+    private var balanceReadout: TextView? = null
+    private var balanceSlider: SeekBar? = null
+    private var autoBalanceButton: TextView? = null
+    private val audioDeviceCallback = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>?) {
+            handler.post { refreshOutputLatency(routeChange = true) }
+        }
+        override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>?) {
+            handler.post { refreshOutputLatency(routeChange = true) }
+        }
+    }
 
     // Dynamic views (rebuilt per screen)
     private var statusView: TextView? = null
@@ -159,7 +177,14 @@ class MainActivity : Activity() {
         player = PlayerController(this)
         loadAmpSettings()
         player.onSessionReady = { session -> amplifier.attach(session) }
-        manualOffsetMs = getSharedPreferences("syncmusic", MODE_PRIVATE).getLong("offsetMs", 0)
+        val prefs0 = getSharedPreferences("syncmusic", MODE_PRIVATE)
+        manualOffsetMs = TimingBalance.snapManual(prefs0.getLong("offsetMs", 0))
+        autoBalance = prefs0.getBoolean("autoBalance", true)
+        refreshOutputLatency(routeChange = false)
+        try {
+            (getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)
+                ?.registerAudioDeviceCallback(audioDeviceCallback, handler)
+        } catch (e: Exception) {}
         player.onCompletion = { playing = false }
         val join = intent?.dataString?.let { Protocol.parseJoinLink(it) }
         if (join != null) {
@@ -208,6 +233,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        try {
+            (getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)
+                ?.unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (e: Exception) {}
         try { unregisterReceiver(controlReceiver) } catch (e: Exception) {}
         handler.removeCallbacks(ticker)
         cleanupSession()
@@ -470,12 +499,151 @@ class MainActivity : Activity() {
         stopService()
     }
 
+    /** Total shift: this phone's player runs this far ahead so the heard sound aligns. */
+    private fun balanceShiftMs(): Long =
+        TimingBalance.totalShiftMs(autoBalance, outputLatencyMs, manualOffsetMs)
+
+    private fun autoLatencyMs(): Long = if (autoBalance) outputLatencyMs else 0L
+
+    /**
+     * Re-measure this phone's output delay (speaker/Bluetooth/...).
+     * Called on start, on route change, and periodically while playing.
+     */
+    private fun refreshOutputLatency(routeChange: Boolean) {
+        val oldShift = balanceShiftMs()
+        val est = AudioLatency.estimate(this, player.routedDeviceType())
+        var latency = est.latencyMs
+        // While playing, refine with the player's render timestamp.
+        player.measuredLatencyMs()?.let { measured ->
+            latency = TimingBalance.smoothLatency(outputLatencyMs, measured)
+        }
+        outputLatencyMs = TimingBalance.clampAutoLatency(latency)
+        outputRouteName = est.routeName
+        val delta = balanceShiftMs() - oldShift
+        if (routeChange && playing && player.isPlaying && kotlin.math.abs(delta) >= 20) {
+            // Headphones/Bluetooth (dis)connected mid-song: jump the player
+            // by the delay difference so the heard sound stays in place.
+            player.seekTo(player.positionMs + delta)
+            setStatus("🎧 Sound output changed ($outputRouteName) — timing auto-balanced ✓")
+        }
+        updateBalanceUi()
+    }
+
+    private fun setManualOffset(newMs: Long) {
+        val snapped = TimingBalance.snapManual(newMs)
+        val delta = snapped - manualOffsetMs
+        if (delta == 0L) { updateBalanceUi(); return }
+        manualOffsetMs = snapped
+        getSharedPreferences("syncmusic", MODE_PRIVATE).edit()
+            .putLong("offsetMs", manualOffsetMs).apply()
+        // Apply at once (10ms steps are inaudible as jumps, and waiting for
+        // drift correction would leave small balances unapplied).
+        if (playing && player.isPlaying) player.seekTo(player.positionMs + delta)
+        updateBalanceUi()
+    }
+
+    private fun setAutoBalance(on: Boolean) {
+        if (on == autoBalance) return
+        val oldShift = balanceShiftMs()
+        autoBalance = on
+        getSharedPreferences("syncmusic", MODE_PRIVATE).edit()
+            .putBoolean("autoBalance", on).apply()
+        val delta = balanceShiftMs() - oldShift
+        if (playing && player.isPlaying && delta != 0L) {
+            player.seekTo(player.positionMs + delta)
+        }
+        updateBalanceUi()
+    }
+
+    private fun updateBalanceUi() {
+        autoBalanceButton?.let { btn ->
+            btn.text = if (autoBalance) "Auto balance: ON ✓  (recommended)"
+                       else "Auto balance: OFF — tap to turn on"
+            btn.background = gradientBg(
+                if (autoBalance) Theme.ACCENT else Theme.CARD2, 18f, this)
+            btn.setTextColor(if (autoBalance) android.graphics.Color.WHITE else Theme.TEXT)
+        }
+        balanceSlider?.progress = ((manualOffsetMs / 10) + 50).toInt().coerceIn(0, 100)
+        val le = listenerEngine
+        val clockLine = if (!isHost && le != null && le.clock.sampleCount() >= 3)
+            "\nClock sync with Host: ±${le.clock.jitterMs()} ms" +
+                " (network ${le.clock.medianRttMs()} ms)"
+        else ""
+        balanceReadout?.text =
+            (if (autoBalance)
+                "Auto: $outputRouteName delay ~$outputLatencyMs ms — corrected by itself ✓"
+             else
+                "Auto is OFF. $outputRouteName delay ~$outputLatencyMs ms is NOT corrected.") +
+            "\nManual: ${TimingBalance.manualLabel(manualOffsetMs)}" +
+            "\nTotal shift: ${if (balanceShiftMs() >= 0) "+" else ""}${balanceShiftMs()} ms" +
+            clockLine
+    }
+
+    /** Player-page card: auto balance + clear manual early/late controls. */
+    private fun timingBalanceCard(col: LinearLayout) {
+        val box = card()
+        box.addView(label("⚖  Timing Balance — early / late fix", Theme.TEXT, 17f))
+        box.addView(label(
+            "Every phone's speaker/Bluetooth delays sound differently, so one " +
+            "phone can sound a bit early and another a bit late. Auto balance " +
+            "measures this phone's delay and corrects it by itself."))
+        autoBalanceButton = bigButton("Auto balance: ON ✓  (recommended)").apply {
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52))
+                .apply { topMargin = dp(6); bottomMargin = dp(6) }
+            setOnClickListener { setAutoBalance(!autoBalance) }
+        }
+        box.addView(autoBalanceButton)
+        balanceReadout = label("", Theme.TEXT, 14f)
+        box.addView(balanceReadout)
+        box.addView(label("Still hearing an echo? Adjust this phone by hand:", Theme.TEXT, 15f))
+        balanceSlider = SeekBar(this).apply {
+            max = 100
+            progress = ((manualOffsetMs / 10) + 50).toInt().coerceIn(0, 100)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) setManualOffset((p - 50) * 10L)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        box.addView(balanceSlider)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(bigButton("◀ −10 ms\nSounds early", Theme.ACCENT2).apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply { rightMargin = dp(4) }
+            setOnClickListener { setManualOffset(manualOffsetMs - TimingBalance.MANUAL_STEP_MS) }
+        })
+        row.addView(bigButton("+10 ms ▶\nSounds late", Theme.ACCENT2).apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
+                .apply { leftMargin = dp(4); rightMargin = dp(4) }
+            setOnClickListener { setManualOffset(manualOffsetMs + TimingBalance.MANUAL_STEP_MS) }
+        })
+        row.addView(bigButton("Reset", Theme.CARD2).apply {
+            textSize = 14f; setTextColor(Theme.TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply { leftMargin = dp(4) }
+            setOnClickListener { setManualOffset(0) }
+        })
+        box.addView(row)
+        box.addView(label(
+            if (isHost) "Tip: on the Party page, tap a friend's slot to fix " +
+                "their timing from here. Their slot shows ±ms timing health."
+            else "Move slowly until the echo becomes one clear sound. " +
+                "Your setting is remembered on this phone."))
+        col.addView(box)
+        updateBalanceUi()
+    }
+
     private fun tick() {
         tickCount++
         equalizerView?.playing = playing && player.isPlaying
         // Host IP can appear/change after hotspot is switched on: keep the
         // party info, QR code and Bluetooth advert up to date automatically.
         if (isHost && inSession && tickCount % 4 == 0) refreshHostPartyInfo()
+        if (tickCount % 8 == 0) refreshOutputLatency(routeChange = false)
         if (!player.prepared) return
         val pos = player.positionMs
         positionView?.text = "${fmtTime(pos)} / ${fmtTime(player.durationMs)}" +
@@ -499,7 +667,7 @@ class MainActivity : Activity() {
             System.currentTimeMillis() - playStartedLocalMs > 4000) {
             val hostNow = le.clock.hostNowMs()
             if (hostNow >= baseHostTimeMs) {
-                val expected = Drift.expectedPosition(basePositionMs, baseHostTimeMs, hostNow, manualOffsetMs)
+                val expected = Drift.expectedPosition(basePositionMs, baseHostTimeMs, hostNow, balanceShiftMs())
                 val drift = expected - pos
                 lastDriftMs = drift
                 when (val action = Drift.decide(drift)) {
@@ -686,7 +854,7 @@ class MainActivity : Activity() {
         texts.addView(label(sub, Theme.MUTED, 13f))
         row.addView(texts)
         row.addView(TextView(this).apply {
-            text = "v0.4.0"; textSize = 12f; gravity = Gravity.CENTER
+            text = "v0.4.1"; textSize = 12f; gravity = Gravity.CENTER
             setTextColor(Theme.MUTED)
             background = cardBg(Theme.CARD2, 16f, this@MainActivity)
             setPadding(dp(10), dp(5), dp(10), dp(5))
@@ -948,6 +1116,7 @@ class MainActivity : Activity() {
         val controls = card()
         playerControls(controls, hostControls = true)
         playerCol.addView(controls)
+        timingBalanceCard(playerCol)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         playButton = bigButton("▶  Play").apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(60), 1f).apply { rightMargin = dp(6) }
@@ -1101,6 +1270,10 @@ class MainActivity : Activity() {
                         leftMargin = dp(3); rightMargin = dp(3); topMargin = dp(3); bottomMargin = dp(3)
                     }
                 }
+                if (slot.slot > 1 && slot.status != SlotStatus.EMPTY &&
+                    slot.status != SlotStatus.DISCONNECTED) {
+                    tv.setOnClickListener { showSlotBalanceDialog(slot) }
+                }
                 row.addView(tv)
                 // Pop-in animation when someone joins / becomes ready.
                 val prev = prevSlotStatus[slot.slot]
@@ -1113,6 +1286,30 @@ class MainActivity : Activity() {
             }
             grid.addView(row)
         }
+    }
+
+    /** Host taps a friend's slot: see their timing health, nudge ±10ms. */
+    private fun showSlotBalanceDialog(slot: SlotState) {
+        val engine = hostEngine ?: return
+        val health = if (slot.syncJitterMs >= 0)
+            "Clock sync: ±${slot.syncJitterMs} ms (network ${slot.syncRttMs} ms)\n" +
+            "Their total balance shift: ${slot.balanceMs} ms"
+        else "Timing health not reported yet — give it a few seconds."
+        AlertDialog.Builder(this)
+            .setTitle("⚖ ${slot.name} — timing")
+            .setMessage("$health\n\nIf their phone sounds late compared to " +
+                "everyone, tap +10. If it sounds early, tap −10. " +
+                "Auto balance on their phone should handle most of it.")
+            .setNegativeButton("◀ −10 ms (sounds early)") { _, _ ->
+                engine.sendNudge(slot.slot, -TimingBalance.MANUAL_STEP_MS)
+                setStatus("Sent −10 ms balance to ${slot.name}")
+            }
+            .setPositiveButton("+10 ms (sounds late) ▶") { _, _ ->
+                engine.sendNudge(slot.slot, TimingBalance.MANUAL_STEP_MS)
+                setStatus("Sent +10 ms balance to ${slot.name}")
+            }
+            .setNeutralButton("Close", null)
+            .show()
     }
 
     private fun hostPlay() {
@@ -1137,14 +1334,16 @@ class MainActivity : Activity() {
     private fun hostPlayNow() {
         val engine = hostEngine ?: return
         if (!player.prepared) return
-        var pos = player.positionMs
+        // Broadcast the AUDIBLE position; own player runs ahead by the
+        // balance shift so the heard sound starts with everyone.
+        var pos = (player.positionMs - autoLatencyMs()).coerceAtLeast(0)
         if (pos >= player.durationMs - 500) pos = 0
         // 2.5s pre-roll: every phone receives the start timestamp and
         // begins at the same second, together.
         val startAt = System.currentTimeMillis() + 2500
         playing = true; baseHostTimeMs = startAt; basePositionMs = pos
         engine.broadcastPlay(startAt, pos)
-        player.playAt(startAt, pos)
+        player.playAt(startAt, TimingBalance.playerPositionFor(pos, balanceShiftMs()))
         val ready = engine.readyCount(); val total = engine.clientCount()
         setStatus("▶ Playing together — $ready of $total friends were Ready")
     }
@@ -1153,10 +1352,12 @@ class MainActivity : Activity() {
         val engine = hostEngine ?: return
         if (!player.prepared) return
         val pauseAt = System.currentTimeMillis() + 700
-        val posAtPause = if (player.isPlaying) player.positionMs + 700 else player.positionMs
+        val posAtPause = (if (player.isPlaying) player.positionMs + 700 else player.positionMs)
+            .minus(autoLatencyMs()).coerceAtLeast(0)
         playing = false; baseHostTimeMs = pauseAt; basePositionMs = posAtPause
         engine.broadcastPause(pauseAt, posAtPause)
-        player.pauseAt(pauseAt)
+        // Pause own player early by the output delay so the heard stop aligns.
+        player.pauseAt(pauseAt - autoLatencyMs())
         setStatus("⏸ Paused for everyone")
     }
 
@@ -1167,7 +1368,8 @@ class MainActivity : Activity() {
         val wasPlaying = player.isPlaying || playing
         baseHostTimeMs = at; basePositionMs = positionMs; playing = wasPlaying
         engine.broadcastSeek(at, positionMs, wasPlaying)
-        if (wasPlaying) player.playAt(at, positionMs) else player.seekTo(positionMs)
+        if (wasPlaying) player.playAt(at, TimingBalance.playerPositionFor(positionMs, balanceShiftMs()))
+        else player.seekTo(TimingBalance.playerPositionFor(positionMs, balanceShiftMs()))
     }
 
     @Deprecated("SAF picker result")
@@ -1332,27 +1534,7 @@ class MainActivity : Activity() {
         val controls = card()
         playerControls(controls, hostControls = false)
         playerCol.addView(controls)
-        val offsetBox = card()
-        offsetBox.addView(label("Fine-tune sync (only for your phone)", Theme.TEXT, 15f))
-        val offsetLabel = label("Offset: ${manualOffsetMs}ms")
-        offsetBox.addView(offsetLabel)
-        val offsetBar = SeekBar(this).apply {
-            max = 100
-            progress = ((manualOffsetMs / 10) + 50).toInt().coerceIn(0, 100)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    manualOffsetMs = (p - 50) * 10L
-                    offsetLabel.text = "Offset: ${manualOffsetMs}ms" +
-                        if (manualOffsetMs > 0) " (you play a bit early)" else if (manualOffsetMs < 0) " (you play a bit late)" else ""
-                    getSharedPreferences("syncmusic", MODE_PRIVATE).edit().putLong("offsetMs", manualOffsetMs).apply()
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        }
-        offsetBox.addView(offsetBar)
-        offsetBox.addView(label("If you hear an echo, move the slider slowly until the sound becomes one."))
-        playerCol.addView(offsetBox)
+        timingBalanceCard(playerCol)
 
         buildShell(
             listOf(homeScroll, partyScroll, playerScroll, lyricsPage(composer = false, engine = null)),
@@ -1538,7 +1720,7 @@ class MainActivity : Activity() {
                                 if (pending != null && playing && le != null) {
                                     val hostNow = le.clock.hostNowMs()
                                     val posNow = Drift.expectedPosition(
-                                        pending.second, pending.first, hostNow, manualOffsetMs)
+                                        pending.second, pending.first, hostNow, balanceShiftMs())
                                     playStartedLocalMs = System.currentTimeMillis()
                                     lastPlayStartedLocalMs = playStartedLocalMs
                                     player.playAt(System.currentTimeMillis() + 300, posNow)
@@ -1566,7 +1748,7 @@ class MainActivity : Activity() {
                         if (player.isPlaying && now - lastPlayStartedLocalMs < 3000) return@post
                         lastPlayStartedLocalMs = now
                         playStartedLocalMs = le.clock.toLocalTimeMs(hostTimeMs)
-                        player.playAt(le.clock.toLocalTimeMs(hostTimeMs), positionMs + manualOffsetMs)
+                        player.playAt(le.clock.toLocalTimeMs(hostTimeMs), TimingBalance.playerPositionFor(positionMs, balanceShiftMs()))
                         setSteps(3)
                         setStatus("▶ Playing together")
                     }
@@ -1576,7 +1758,7 @@ class MainActivity : Activity() {
                     playing = false; pendingPlay = null
                     baseHostTimeMs = hostTimeMs; basePositionMs = positionMs
                     handler.post {
-                        player.pauseAt(le.clock.toLocalTimeMs(hostTimeMs))
+                        player.pauseAt(le.clock.toLocalTimeMs(hostTimeMs) - autoLatencyMs())
                         setStatus("⏸ Paused by Host")
                     }
                 }
@@ -1589,8 +1771,16 @@ class MainActivity : Activity() {
                         } else if (isPlaying) {
                             playStartedLocalMs = le.clock.toLocalTimeMs(hostTimeMs)
                             lastPlayStartedLocalMs = System.currentTimeMillis()
-                            player.playAt(le.clock.toLocalTimeMs(hostTimeMs), positionMs + manualOffsetMs)
-                        } else player.seekTo(positionMs)
+                            player.playAt(le.clock.toLocalTimeMs(hostTimeMs), TimingBalance.playerPositionFor(positionMs, balanceShiftMs()))
+                        } else player.seekTo(TimingBalance.playerPositionFor(positionMs, balanceShiftMs()))
+                    }
+                }
+                override fun onNudge(deltaMs: Long) {
+                    handler.post {
+                        setManualOffset(manualOffsetMs + deltaMs)
+                        setStatus("⚖ Host adjusted your timing balance by " +
+                            "${if (deltaMs >= 0) "+" else ""}$deltaMs ms " +
+                            "(now ${TimingBalance.manualLabel(manualOffsetMs)})")
                     }
                 }
                 override fun onCards(newCards: List<LyricCard>) {
@@ -1606,6 +1796,7 @@ class MainActivity : Activity() {
                     }
                 }
             })
+        engine.balanceMsProvider = { balanceShiftMs() }
         listenerEngine = engine
         engine.connect()
     }
