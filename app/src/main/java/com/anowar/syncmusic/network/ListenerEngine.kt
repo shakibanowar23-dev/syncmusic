@@ -30,6 +30,7 @@ interface ListenerCallbacks {
     fun onPauseAt(hostTimeMs: Long, positionMs: Long)
     fun onSeek(hostTimeMs: Long, positionMs: Long, playing: Boolean)
     fun onCards(cards: List<LyricCard>)
+    fun onNudge(deltaMs: Long)
     fun onDisconnected(reason: String)
 }
 
@@ -42,6 +43,8 @@ class ListenerEngine(
     private val cb: ListenerCallbacks
 ) {
     val clock = ClockSync()
+    /** UI supplies this phone's total timing-balance shift for reports. */
+    @Volatile var balanceMsProvider: () -> Long = { 0 }
     @Volatile var running = false; private set
     @Volatile private var lastHostSeen = System.currentTimeMillis()
     private var socket: Socket? = null
@@ -104,6 +107,7 @@ class ListenerEngine(
             lastHostSeen = System.currentTimeMillis()
             thread(name = "listener-heartbeat") { heartbeatLoop() }
             thread(name = "listener-clock") { clockLoop() }
+            thread(name = "listener-syncreport") { syncReportLoop() }
 
             while (running) {
                 val line = reader.readLine() ?: break
@@ -121,6 +125,7 @@ class ListenerEngine(
                     "PAUSE_AT" -> cb.onPauseAt(o.optLong("hostTime"), o.optLong("positionMs"))
                     "SEEK" -> cb.onSeek(o.optLong("hostTime"), o.optLong("positionMs"), o.optBoolean("playing"))
                     "CARDS" -> cb.onCards(Protocol.parseCards(o))
+                    "NUDGE" -> cb.onNudge(o.optLong("deltaMs"))
                     "HOST_BYE" -> {
                         cb.onDisconnected("Host ended the session")
                         running = false
@@ -180,9 +185,26 @@ class ListenerEngine(
                 } catch (e: Exception) {
                     // timeout or transient — retry next round
                 }
-                Thread.sleep(if (clock.sampleCount() < 10) 200 else 3000)
+                // Burst on join for a fast, solid estimate, then keep
+                // refining every second during the whole party so clock
+                // drift between phones is continuously corrected.
+                Thread.sleep(if (clock.sampleCount() < 30) 100 else 1000)
             }
         } catch (e: Exception) { }
+    }
+
+    /** Tell the host how tight this phone's timing is (slot shows ±ms). */
+    private fun syncReportLoop() {
+        while (running) {
+            Thread.sleep(4000)
+            if (!running) break
+            if (clock.sampleCount() >= 3) {
+                send(Protocol.msg("SYNC_REPORT")
+                    .put("jitterMs", clock.jitterMs())
+                    .put("rttMs", clock.medianRttMs())
+                    .put("balanceMs", balanceMsProvider()))
+            }
+        }
     }
 
     private fun handleFileMeta(meta: FileMeta) {

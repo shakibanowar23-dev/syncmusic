@@ -16,7 +16,7 @@ JUNIT = f"{POM}/deps/junit-platform-console-standalone-1.10.2.jar"
 KS = os.path.expanduser("~/workspace/apk-smooth/tools/smooth.keystore")
 APP = f"{ROOT}/app/src/main"
 BUILD = f"{ROOT}/build"
-OUT = os.path.expanduser("~/workspace/your_files/SyncMusic-v4.apk")
+OUT = os.path.expanduser("~/workspace/your_files/SyncMusic-v41.apk")
 OUT_COPY = os.path.expanduser("~/workspace/your_files/SyncMusic-MVP.apk")
 JAVA_HOME = os.path.expanduser("~/workspace/tools/jdk/jdk-21.0.13.1+2")
 ENV = dict(os.environ, JAVA_HOME=JAVA_HOME, PATH=f"{JAVA_HOME}/bin:" + os.environ["PATH"])
@@ -36,6 +36,7 @@ def main():
     if stage in ("all", "test"):
         tout = f"{BUILD}/test-classes"; shutil.rmtree(tout, ignore_errors=True); os.makedirs(tout)
         srcs = [f"{APP}/java/com/anowar/syncmusic/sync/ClockSync.kt",
+                f"{APP}/java/com/anowar/syncmusic/sync/TimingBalance.kt",
                 f"{APP}/java/com/anowar/syncmusic/data/Models.kt",
                 f"{APP}/java/com/anowar/syncmusic/network/Protocol.kt",
                 f"{APP}/java/com/anowar/syncmusic/ui/QrCode.kt",
@@ -54,7 +55,7 @@ def main():
         run([AAPT2, "link", "-o", f"{BUILD}/resources.apk", "-I", ANDROID_JAR,
              "--manifest", f"{APP}/AndroidManifest.xml",
              "--min-sdk-version", "26", "--target-sdk-version", "35",
-             "--version-code", "6", "--version-name", "0.4.0"] + flats)
+             "--version-code", "7", "--version-name", "0.4.1"] + flats)
 
         classes = f"{BUILD}/classes"; shutil.rmtree(classes, ignore_errors=True); os.makedirs(classes)
         srcs = glob.glob(f"{APP}/java/**/*.kt", recursive=True)

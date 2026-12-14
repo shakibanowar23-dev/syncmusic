@@ -93,3 +93,19 @@ confirm before publishing.)*
   TX power + low-latency scan/advertise on all PHYs, large socket buffers.
 - Media notification (song, Play/Pause for host, Leave), true background
   playback (foreground mediaPlayback service), home-screen widget.
+
+## Version 0.4.1
+- Timing Balance (early/late fix): each phone automatically measures its
+  own audio output delay (speaker/wired/Bluetooth route + hardware buffer,
+  refined from the player render timestamp while playing) and runs ahead by
+  that amount, so the *heard* sound lines up on every phone — not just the
+  player position. Re-measured on join, periodically, and when the output
+  route changes (headphones/Bluetooth connected mid-song auto-rebalances).
+- Player page "Timing Balance" card (host and listener): Auto balance
+  toggle (ON by default), live readout (route delay, manual value, total
+  shift, clock-sync ±ms), manual slider -500..+500 ms with
+  "Sounds early / Sounds late" ±10 ms buttons and Reset, persisted.
+- Stronger clock sync: 40 samples, outlier rejection, 1s continuous
+  refinement during playback; listeners report timing health, host slots
+  show ±ms jitter and the host can tap a friend's slot to nudge their
+  balance ±10 ms remotely.

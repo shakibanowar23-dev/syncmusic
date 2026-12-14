@@ -74,6 +74,23 @@ class PlayerController(private val context: Context? = null) {
     }
 
     val positionMs: Long get() = try { mp?.currentPosition?.toLong() ?: 0 } catch (e: Exception) { 0 }
+
+    /** Current output device type (speaker/Bluetooth/...), API 28+. */
+    fun routedDeviceType(): Int? = try {
+        if (android.os.Build.VERSION.SDK_INT >= 28) mp?.routedDevice?.type else null
+    } catch (e: Exception) { null }
+
+    /** Measured output latency from the render timestamp, if plausible. */
+    fun measuredLatencyMs(): Long? {
+        val p = mp ?: return null
+        if (!AudioLatency.timestampSupported || !isPlaying) return null
+        return try {
+            val ts = p.timestamp ?: return null
+            AudioLatency.measuredFromTimestamp(
+                ts.anchorMediaTimeUs, ts.anchorSystemNanoTime,
+                ts.mediaClockRate, positionMs)
+        } catch (e: Exception) { null }
+    }
     val isPlaying: Boolean get() = try { mp?.isPlaying == true } catch (e: Exception) { false }
 
     /**
