@@ -2,6 +2,7 @@ package com.anowar.syncmusic
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,8 +17,10 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -36,17 +39,25 @@ import com.anowar.syncmusic.network.ListenerEngine
 import com.anowar.syncmusic.network.NetUtil
 import com.anowar.syncmusic.network.NsdHelper
 import com.anowar.syncmusic.network.Protocol
+import com.anowar.syncmusic.player.AmpPresets
+import com.anowar.syncmusic.player.AmpSettings
+import com.anowar.syncmusic.player.Amplifier
 import com.anowar.syncmusic.player.PlayerController
+import com.anowar.syncmusic.service.PartyState
 import com.anowar.syncmusic.service.PlaybackService
+import com.anowar.syncmusic.service.SyncWidgetProvider
 import com.anowar.syncmusic.sync.Drift
 import com.anowar.syncmusic.sync.DriftAction
 import com.anowar.syncmusic.ui.EqualizerView
+import com.anowar.syncmusic.ui.PageNav
 import com.anowar.syncmusic.ui.QrCode
 import com.anowar.syncmusic.ui.RadarView
 import com.anowar.syncmusic.ui.Theme
 import com.anowar.syncmusic.ui.bigButton
 import com.anowar.syncmusic.ui.card
 import com.anowar.syncmusic.ui.cardBg
+import com.anowar.syncmusic.ui.colouredGlow
+import com.anowar.syncmusic.ui.gradientBg
 import com.anowar.syncmusic.ui.dp
 import com.anowar.syncmusic.ui.fmtTime
 import com.anowar.syncmusic.ui.input
@@ -96,6 +107,45 @@ class MainActivity : Activity() {
     private var pendingJoin: Protocol.JoinInfo? = null
     private var pendingName: String = "Listener"
     private val prevSlotStatus = mutableMapOf<Int, SlotStatus>()
+    // Page navigation state (pages built once per shell, never rebuilt on switch)
+    private var pages: List<View> = emptyList()
+    private var navItems: List<LinearLayout> = emptyList()
+    private var pagerBox: FrameLayout? = null
+    private var currentPage = PageNav.HOME
+    private var pageAnimating = false
+    private var cardsListView: TextView? = null
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchDownTime = 0L
+    private var touchOnSeekBar = false
+    private var fabButton: TextView? = null
+    // Ready-gating: never play before the full song is downloaded+loaded.
+    @Volatile private var listenerSongReady = false
+    private var pendingPlay: Pair<Long, Long>? = null // hostTime, position
+    private var lastPlayStartedLocalMs = 0L
+    private var playButton: TextView? = null
+    // Drift correction restraint (stutter fix)
+    private var playStartedLocalMs = 0L
+    private var lastDriftSeekMs = 0L
+    private var bigDriftStreak = 0
+    private val amplifier = Amplifier()
+    private var lastDriftMs = 0L
+    private val ampSliders = mutableListOf<SeekBar>()
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+    private var currentSongName: String = "No song yet"
+    private var lastPartyStateKey: String = ""
+    private val controlReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(ctx: android.content.Context?, intent: Intent?) {
+            when (intent?.getStringExtra(PartyState.EXTRA_ACTION)) {
+                PartyState.ACT_PLAY_PAUSE -> if (isHost && inSession) {
+                    if (playing) hostPause() else hostPlay()
+                }
+                PartyState.ACT_LEAVE -> if (inSession) {
+                    cleanupSession(); showRolePicker()
+                }
+            }
+        }
+    }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -107,6 +157,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         player = PlayerController(this)
+        loadAmpSettings()
+        player.onSessionReady = { session -> amplifier.attach(session) }
         manualOffsetMs = getSharedPreferences("syncmusic", MODE_PRIVATE).getLong("offsetMs", 0)
         player.onCompletion = { playing = false }
         val join = intent?.dataString?.let { Protocol.parseJoinLink(it) }
@@ -116,6 +168,36 @@ class MainActivity : Activity() {
             showRolePicker()
         }
         handler.post(ticker)
+        try {
+            val filter = android.content.IntentFilter(PartyState.ACTION_CONTROL)
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(controlReceiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(controlReceiver, filter)
+            }
+        } catch (e: Exception) {}
+    }
+
+    /** Push song/status to media notification + home-screen widget. */
+    private fun updatePartyState() {
+        if (!inSession) return
+        val members = if (isHost) (hostEngine?.clientCount() ?: 0) + 1 else 0
+        val status = when {
+            playing -> "Playing together" + if (members > 0) " • $members people" else ""
+            isHost -> "Party open" + if (members > 1) " • $members people" else " • waiting for friends"
+            listenerSongReady -> "Ready ✓ waiting for Host"
+            else -> "Loading song…"
+        }
+        val key = "$currentSongName|$status|$playing|$isHost|$members"
+        if (key == lastPartyStateKey) return
+        lastPartyStateKey = key
+        PartyState.save(this, currentSongName, status, playing, isHost, members)
+        SyncWidgetProvider.refresh(this)
+        try {
+            startForegroundService(Intent(this, PlaybackService::class.java)
+                .putExtra("song", currentSongName).putExtra("status", status)
+                .putExtra("playing", playing).putExtra("isHost", isHost))
+        } catch (e: Exception) {}
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -126,33 +208,209 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(controlReceiver) } catch (e: Exception) {}
         handler.removeCallbacks(ticker)
         cleanupSession()
         if (::player.isInitialized) player.release()
         super.onDestroy()
     }
 
-    @Deprecated("Back goes to role picker during a session")
+    @Deprecated("Back: Home page first, then leave session")
     override fun onBackPressed() {
-        if (inSession) showRolePicker() else super.onBackPressed()
+        when (PageNav.backAction(currentPage, inSession)) {
+            "home" -> selectPage(PageNav.HOME)
+            "leave" -> showRolePicker()
+            else -> super.onBackPressed()
+        }
     }
 
     // ---------- common ----------
 
-    private fun rootScroll(): Pair<ScrollView, LinearLayout> {
+    // ---------- page shell: swipe pages + bottom navigation ----------
+
+    private fun pageScroll(): Pair<ScrollView, LinearLayout> {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(18), dp(18), dp(28))
+            setPadding(dp(16), dp(14), dp(16), dp(16))
             setBackgroundColor(Theme.BG)
         }
-        val scroll = ScrollView(this).apply { setBackgroundColor(Theme.BG); addView(col) }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Theme.BG)
+            isFillViewport = true
+            addView(col)
+        }
         return scroll to col
     }
 
-    private fun showScreen(scroll: ScrollView) {
-        scroll.alpha = 0f
-        setContentView(scroll)
-        scroll.animate().alpha(1f).setDuration(280).start()
+    private fun placeholderPage(tab: String, text: String): View {
+        val (scroll, col) = pageScroll()
+        col.addView(title(tab))
+        val box = card()
+        box.addView(label(text, Theme.TEXT, 16f))
+        col.addView(box)
+        col.addView(bigButton("Go to Home", Theme.ACCENT2).apply {
+            setOnClickListener { selectPage(PageNav.HOME) }
+        })
+        return scroll
+    }
+
+    private fun buildShell(pageViews: List<View>, startPage: Int, initialStatus: String) {
+        pages = pageViews
+        currentPage = PageNav.clamp(startPage)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Theme.BG)
+        }
+        // Persistent status banner above the bottom bar (visible on every page)
+        statusView = TextView(this).apply {
+            text = initialStatus
+            textSize = 14f
+            setTextColor(Theme.WARN)
+            background = cardBg(Theme.CARD, 0f, this@MainActivity)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        root.addView(statusView)
+
+        pagerBox = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        pageViews.forEachIndexed { i, page ->
+            page.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            page.visibility = if (i == currentPage) View.VISIBLE else View.GONE
+            pagerBox!!.addView(page)
+        }
+        root.addView(pagerBox)
+
+        // Bottom navigation bar (like the DMP app): icon + label, pill highlight
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Theme.CARD)
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+        }
+        val icons = listOf("ic_nav_home", "ic_nav_party", "ic_nav_player", "ic_nav_lyrics")
+            .map { resources.getIdentifier(it, "drawable", packageName) }
+        navItems = PageNav.TABS.mapIndexed { i, tab ->
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(6), dp(4), dp(4))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { leftMargin = dp(3); rightMargin = dp(3) }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { selectPage(i) }
+            }
+            item.addView(ImageView(this).apply {
+                setImageResource(icons[i])
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+            })
+            item.addView(TextView(this).apply {
+                text = tab; textSize = 12f; gravity = Gravity.CENTER
+                setTextColor(Theme.TEXT)
+            })
+            nav.addView(item)
+            item
+        }
+        root.addView(nav)
+        updateNav()
+        val frame = FrameLayout(this).apply { setBackgroundColor(Theme.BG); addView(root) }
+        fabButton = TextView(this).apply {
+            text = "+"; textSize = 30f; gravity = Gravity.CENTER
+            setTextColor(android.graphics.Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            background = gradientBg(Theme.ACCENT2, 28f, this@MainActivity)
+            colouredGlow(Theme.ACCENT2)
+            layoutParams = FrameLayout.LayoutParams(dp(56), dp(56)).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                rightMargin = dp(18); bottomMargin = dp(96)
+            }
+            isClickable = true
+        }
+        frame.addView(fabButton)
+        frame.alpha = 0f
+        setContentView(frame)
+        frame.animate().alpha(1f).setDuration(240).start()
+    }
+
+    private fun updateNav() {
+        navItems.forEachIndexed { i, item ->
+            val selected = i == currentPage
+            item.background = if (selected) cardBg(Theme.ACCENT, 18f, this) else null
+            val icon = item.getChildAt(0) as ImageView
+            val text = item.getChildAt(1) as TextView
+            icon.setColorFilter(if (selected) android.graphics.Color.WHITE else Theme.MUTED)
+            text.setTextColor(if (selected) android.graphics.Color.WHITE else Theme.MUTED)
+            text.typeface = if (selected) android.graphics.Typeface.DEFAULT_BOLD
+                else android.graphics.Typeface.DEFAULT
+            if (selected) {
+                item.scaleX = 0.92f; item.scaleY = 0.92f
+                item.animate().scaleX(1f).scaleY(1f).setDuration(220).start()
+            }
+        }
+    }
+
+    private fun selectPage(index: Int) {
+        val target = PageNav.clamp(index)
+        if (target == currentPage || pages.isEmpty() || pageAnimating) return
+        val dir = PageNav.direction(currentPage, target)
+        val oldPage = pages[currentPage]
+        val newPage = pages[target]
+        currentPage = target
+        updateNav()
+        val width = (pagerBox?.width ?: 0).takeIf { it > 0 } ?: dp(380)
+        pageAnimating = true
+        newPage.visibility = View.VISIBLE
+        newPage.translationX = dir * width.toFloat()
+        newPage.animate().translationX(0f).setDuration(270)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction { pageAnimating = false }
+            .start()
+        oldPage.animate().translationX(-dir * width.toFloat()).setDuration(270)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                oldPage.visibility = View.GONE
+                oldPage.translationX = 0f
+            }
+            .start()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchDownX = ev.rawX; touchDownY = ev.rawY
+                touchDownTime = ev.eventTime
+                touchOnSeekBar = isTouchOnSeekBar(ev)
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!touchOnSeekBar && pages.isNotEmpty()) {
+                    val target = PageNav.swipeTarget(
+                        currentPage, ev.rawX - touchDownX, ev.rawY - touchDownY,
+                        ev.eventTime - touchDownTime
+                    )
+                    if (target != null) {
+                        selectPage(target)
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isTouchOnSeekBar(ev: MotionEvent): Boolean {
+        val sb = seekBar ?: return false
+        if (!sb.isShown) return false
+        val loc = IntArray(2)
+        sb.getLocationOnScreen(loc)
+        return ev.rawX >= loc[0] && ev.rawX <= loc[0] + sb.width &&
+            ev.rawY >= loc[1] - dp(14) && ev.rawY <= loc[1] + sb.height + dp(14)
     }
 
     private fun setStatus(text: String) {
@@ -178,6 +436,20 @@ class MainActivity : Activity() {
 
     private fun startService() {
         try { startForegroundService(Intent(this, PlaybackService::class.java)) } catch (e: Exception) {}
+        // Max-performance Wi-Fi during the party: low-latency lock stops
+        // the radio dozing between packets (a stutter source). Band/speed
+        // itself is phone hardware — 5GHz hotspot tip is shown to host.
+        try {
+            if (wifiLock == null) {
+                val wifi = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                val mode = if (android.os.Build.VERSION.SDK_INT >= 29)
+                    android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = wifi?.createWifiLock(mode, "syncmusic-party")?.apply {
+                    setReferenceCounted(false); acquire()
+                }
+            }
+        } catch (e: Exception) {}
     }
 
     private fun stopService() {
@@ -193,6 +465,8 @@ class MainActivity : Activity() {
         playing = false
         inSession = false
         prevSlotStatus.clear()
+        try { wifiLock?.release() } catch (e: Exception) {}
+        wifiLock = null
         stopService()
     }
 
@@ -205,7 +479,10 @@ class MainActivity : Activity() {
         if (!player.prepared) return
         val pos = player.positionMs
         positionView?.text = "${fmtTime(pos)} / ${fmtTime(player.durationMs)}" +
-            if (!isHost && listenerEngine != null) "   •   Sync offset: ${listenerEngine!!.clock.offsetMs()}ms" else ""
+            if (!isHost && listenerEngine != null && playing)
+                if (kotlin.math.abs(lastDriftMs) <= 80) "   •   In sync ✓"
+                else "   •   Syncing…"
+            else ""
         if (!seeking) {
             seekBar?.let {
                 it.max = (player.durationMs / 1000).toInt().coerceAtLeast(1)
@@ -214,17 +491,42 @@ class MainActivity : Activity() {
         }
         updateLyric(pos)
         val le = listenerEngine
-        if (!isHost && le != null && playing && player.isPlaying) {
+        // Drift check only every 2s, never in the first 4s after start,
+        // hard seek only on repeated big drift with a long cooldown.
+        // (Checking every 500ms with tight thresholds = constant audible
+        // corrections = the "stuttering" the user heard.)
+        if (!isHost && le != null && playing && player.isPlaying && tickCount % 4 == 0 &&
+            System.currentTimeMillis() - playStartedLocalMs > 4000) {
             val hostNow = le.clock.hostNowMs()
             if (hostNow >= baseHostTimeMs) {
                 val expected = Drift.expectedPosition(basePositionMs, baseHostTimeMs, hostNow, manualOffsetMs)
                 val drift = expected - pos
+                lastDriftMs = drift
                 when (val action = Drift.decide(drift)) {
-                    DriftAction.NONE -> player.setSpeed(1.0f)
-                    DriftAction.SPEED_UP, DriftAction.SLOW_DOWN -> player.setSpeed(Drift.speedFor(action))
-                    DriftAction.SEEK -> { player.seekTo(expected); player.setSpeed(1.0f) }
+                    DriftAction.NONE -> { bigDriftStreak = 0; player.setSpeed(1.0f) }
+                    DriftAction.SPEED_UP, DriftAction.SLOW_DOWN -> {
+                        bigDriftStreak = 0; player.setSpeed(Drift.speedFor(action))
+                    }
+                    DriftAction.SEEK -> {
+                        bigDriftStreak++
+                        val now = System.currentTimeMillis()
+                        if (bigDriftStreak >= 2 && now - lastDriftSeekMs > 8000) {
+                            lastDriftSeekMs = now; bigDriftStreak = 0
+                            player.seekTo(expected); player.setSpeed(1.0f)
+                        } else {
+                            // Nudge gently while confirming the drift is real.
+                            player.setSpeed(if (drift > 0) 1.005f else 0.995f)
+                        }
+                    }
                 }
             }
+        }
+        if (tickCount % 4 == 0) updatePartyState()
+        // Host Play button shows ready count.
+        if (isHost) hostEngine?.let { e ->
+            val total = e.clientCount()
+            playButton?.text = if (total == 0) "▶  Play"
+                else "▶  Play (${e.readyCount()}/$total ready)"
         }
     }
 
@@ -246,8 +548,8 @@ class MainActivity : Activity() {
     private fun lyricCardView(col: LinearLayout) {
         val cardBox = card()
         lyricView = TextView(this).apply {
-            textSize = 20f; setTextColor(Theme.TEXT); gravity = Gravity.CENTER
-            setPadding(dp(8), dp(18), dp(8), dp(18)); minHeight = dp(72)
+            textSize = 22f; setTextColor(Theme.TEXT); gravity = Gravity.CENTER
+            setPadding(dp(8), dp(22), dp(8), dp(22)); minHeight = dp(110)
         }
         cardBox.addView(lyricView)
         col.addView(cardBox)
@@ -283,6 +585,74 @@ class MainActivity : Activity() {
         }
         col.addView(vol)
         player.setVolume(0.9f)
+        amplifierCard(col)
+    }
+
+    private fun loadAmpSettings() {
+        val p = getSharedPreferences("syncmusic", MODE_PRIVATE)
+        amplifier.settings = AmpSettings(
+            boostDb = p.getInt("ampBoost", 0), bass = p.getInt("ampBass", 0),
+            treble = p.getInt("ampTreble", 0), surround = p.getInt("ampSurround", 0),
+            preset = p.getString("ampPreset", "Normal") ?: "Normal")
+    }
+
+    private fun saveAmpSettings() {
+        val s = amplifier.settings
+        getSharedPreferences("syncmusic", MODE_PRIVATE).edit()
+            .putInt("ampBoost", s.boostDb).putInt("ampBass", s.bass)
+            .putInt("ampTreble", s.treble).putInt("ampSurround", s.surround)
+            .putString("ampPreset", s.preset).apply()
+        amplifier.apply()
+    }
+
+    /** Sound Amplifier style controls — this phone's sound only. */
+    private fun amplifierCard(col: LinearLayout) {
+        col.addView(label("🔊  Amplifier — this phone's sound", Theme.TEXT, 17f))
+        col.addView(label("Boost quiet sound, tune bass/treble. Each phone sets its own; timing stays together.", Theme.MUTED, 13f))
+        ampSliders.clear()
+        // Preset buttons, two rows of three
+        AmpPresets.names.chunked(3).forEach { rowNames ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowNames.forEach { name ->
+                row.addView(bigButton(name).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
+                        .apply { leftMargin = dp(3); rightMargin = dp(3); topMargin = dp(4) }
+                    textSize = 13f
+                    setOnClickListener {
+                        amplifier.settings = AmpPresets.forName(name)
+                        refreshAmpSliders(); saveAmpSettings()
+                        setStatus("Amplifier preset: $name")
+                    }
+                })
+            }
+            col.addView(row)
+        }
+        fun ampSlider(title: String, max: Int, value: Int, onChange: (Int) -> Unit) {
+            col.addView(label(title))
+            val sb = SeekBar(this).apply {
+                this.max = max; progress = value
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (fromUser) { onChange(p); saveAmpSettings() }
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) {}
+                })
+            }
+            ampSliders.add(sb)
+            col.addView(sb)
+        }
+        val s = amplifier.settings
+        ampSlider("Sound boost (louder than normal)", 15, s.boostDb) { amplifier.settings.boostDb = it }
+        ampSlider("Bass (low sounds)", 100, s.bass) { amplifier.settings.bass = it }
+        ampSlider("Treble (high sounds)", 100, s.treble + 50) { amplifier.settings.treble = it - 50 }
+        ampSlider("Surround", 100, s.surround) { amplifier.settings.surround = it }
+    }
+
+    private fun refreshAmpSliders() {
+        val s = amplifier.settings
+        val values = listOf(s.boostDb, s.bass, s.treble + 50, s.surround)
+        ampSliders.forEachIndexed { i, sb -> if (i < values.size) sb.progress = values[i] }
     }
 
     private fun stepCard(col: LinearLayout, steps: List<String>) {
@@ -293,23 +663,141 @@ class MainActivity : Activity() {
         col.addView(box)
     }
 
-    // ---------- role picker ----------
+    // ---------- shared page pieces ----------
+
+    private fun headerRow(col: LinearLayout, heading: String, sub: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(TextView(this).apply {
+            text = "♪"; textSize = 22f; gravity = Gravity.CENTER
+            setTextColor(android.graphics.Color.WHITE)
+            background = gradientBg(Theme.ACCENT2, 26f, this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            elevation = dp(4).toFloat()
+        })
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(12) }
+        }
+        texts.addView(title(heading, 26f))
+        texts.addView(label(sub, Theme.MUTED, 13f))
+        row.addView(texts)
+        row.addView(TextView(this).apply {
+            text = "v0.4.0"; textSize = 12f; gravity = Gravity.CENTER
+            setTextColor(Theme.MUTED)
+            background = cardBg(Theme.CARD2, 16f, this@MainActivity)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        })
+        col.addView(row)
+    }
+
+    /** Colourful gradient tile like the reference UI, with a small badge. */
+    private fun gradientTile(badge: String, big: String, caption: String, color: Int): View {
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = cardBg(Theme.CARD, 20f, this@MainActivity)
+            elevation = dp(5).toFloat()
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(4); rightMargin = dp(4) }
+        }
+        tile.addView(TextView(this).apply {
+            text = badge; textSize = 11f; gravity = Gravity.CENTER
+            setTextColor(android.graphics.Color.WHITE)
+            background = gradientBg(color, 12f, this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+                .apply { gravity = Gravity.START }
+        })
+        tile.addView(TextView(this).apply {
+            text = big; textSize = 26f; gravity = Gravity.CENTER
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(android.graphics.Color.WHITE)
+            background = gradientBg(color, 18f, this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+                .apply { topMargin = dp(4); bottomMargin = dp(8) }
+            elevation = dp(6).toFloat()
+        })
+        tile.addView(label(caption, Theme.TEXT, 13f).apply { gravity = Gravity.CENTER })
+        return tile
+    }
+
+    private fun tilesRow(col: LinearLayout) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        row.addView(gradientTile("1", "15", "Phones together", Theme.ACCENT2))
+        row.addView(gradientTile("2", "QR", "Scan & join", Theme.ACCENT))
+        row.addView(gradientTile("3", "♪", "Fully offline", Theme.WARN))
+        col.addView(row)
+    }
+
+    private fun refreshCardsList() {
+        cardsListView?.text = if (cards.isEmpty())
+            "No lyric cards yet. The Host can add cards and they appear here on every phone."
+        else cards.joinToString("\n") { "${fmtTime(it.atMs)}  —  ${it.text}" }
+    }
+
+    private fun lyricsPage(composer: Boolean, engine: HostEngine?): View {
+        val (scroll, col) = pageScroll()
+        headerRow(col, "Lyrics", "Cards appear with the song")
+        lyricCardView(col)
+        val listBox = card()
+        listBox.addView(label("All cards", Theme.TEXT, 16f))
+        cardsListView = label("")
+        listBox.addView(cardsListView)
+        col.addView(listBox)
+        refreshCardsList()
+        if (composer && engine != null) {
+            val box = card()
+            box.addView(label("Add a lyric / note card", Theme.TEXT, 16f))
+            val lyricText = input("Type a lyric line or a short note")
+            val lyricSec = input("Show at second (blank = current time)").apply {
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            }
+            box.addView(lyricText); box.addView(lyricSec)
+            box.addView(bigButton("Add card and send to everyone", Theme.ACCENT2).apply {
+                setOnClickListener {
+                    val text = lyricText.text.toString().trim()
+                    if (text.isEmpty()) { setStatus("Type the card text first"); return@setOnClickListener }
+                    val sec = lyricSec.text.toString().toLongOrNull()
+                    val atMs = if (sec != null) sec * 1000 else player.positionMs
+                    cards = (cards + LyricCard(atMs, text)).sortedBy { it.atMs }
+                    engine.updateCards(cards)
+                    lyricText.setText("")
+                    refreshCardsList()
+                    setStatus("Card sent ✓")
+                }
+            })
+            col.addView(box)
+        } else {
+            col.addView(label("Only the Host adds cards. They pop up here automatically at the right second."))
+        }
+        return scroll
+    }
+
+    // ---------- role picker (Home) ----------
 
     private fun showRolePicker() {
         cleanupSession()
         player.release()
         cards = emptyList(); shownCardText = null
-        val (scroll, col) = rootScroll()
-        col.addView(title("🎵 SyncMusic", 32f).apply { gravity = Gravity.CENTER })
-        col.addView(label("Version 0.2.0", Theme.MUTED, 13f).apply { gravity = Gravity.CENTER })
+        val (scroll, col) = pageScroll()
+        headerRow(col, "SyncMusic", "Version 0.4.0")
+        tilesRow(col)
         radarView = RadarView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(110), dp(110)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(96)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
             }
         }
         col.addView(radarView)
         col.addView(label(
-            "Listen to the same song together on 15 phones — no internet needed.\nOne person is the Host and picks the song. Everyone else joins as a Listener.",
+            "Listen to the same song together on 15 phones — no internet needed. " +
+            "One person is the Host and picks the song. Everyone else joins as a Listener.",
             Theme.MUTED, 15f
         ).apply { gravity = Gravity.CENTER })
         col.addView(bigButton("🎉  Create Party (I'm the Host)").apply {
@@ -318,12 +806,25 @@ class MainActivity : Activity() {
         col.addView(bigButton("🎧  Join Party (I'm a Listener)", Theme.ACCENT2).apply {
             setOnClickListener { requestSessionPermissions(); showListenerScreen(null) }
         })
-        col.addView(label(
-            "How it works: the Host turns on their phone hotspot, Listeners connect to that hotspot, " +
+        val how = card()
+        how.addView(label("How it works", Theme.TEXT, 16f))
+        how.addView(label(
+            "The Host turns on their phone hotspot, Listeners connect to that hotspot, " +
             "then join the party inside this app. Bluetooth helps phones find the party nearby; " +
             "the music itself travels over the hotspot/Wi-Fi, because Bluetooth is too slow for 15 phones."
         ))
-        showScreen(scroll)
+        col.addView(how)
+        buildShell(
+            listOf(
+                scroll,
+                placeholderPage("Party", "Create a party or join a friend's party from Home — the party, QR code and people will appear here."),
+                placeholderPage("Player", "The song controls will appear here once you are in a party."),
+                placeholderPage("Lyrics", "Lyric cards will appear here once you are in a party.")
+            ),
+            PageNav.HOME,
+            "Create a party or join a friend's party"
+        )
+        fabButton?.setOnClickListener { requestSessionPermissions(); showHostScreen() }
     }
 
     // ---------- host ----------
@@ -344,56 +845,134 @@ class MainActivity : Activity() {
         ble = BleHelper(this)
         startService()
 
-        val (scroll, col) = rootScroll()
-        col.addView(title("🎉 Your Party"))
-        stepCard(col, listOf(
-            "Turn ON your phone hotspot (button below). Friends connect to your hotspot like normal Wi-Fi.",
-            "Pick a song.",
-            "Friends open SyncMusic, tap Join Party, and tap your party — or scan the QR code below with their phone camera.",
-            "When a friend shows green \"Ready\", press Play. The song starts on every phone together."
+        // ----- Home page: setup steps -----
+        val (homeScroll, home) = pageScroll()
+        headerRow(home, "Your Party", "You are the Host")
+        tilesRow(home)
+        stepCard(home, listOf(
+            "Turn ON your phone hotspot. Friends connect to it like normal Wi-Fi.",
+            "Go to Player page and pick a song.",
+            "Friends tap Join Party, then your party — or scan the QR on the Party page.",
+            "When a friend shows green \"Ready\", press Play on the Player page."
         ))
-        col.addView(bigButton("📶  Open Hotspot Settings", Theme.CARD2).apply {
+        home.addView(bigButton("📶  Open Hotspot Settings", Theme.ACCENT2).apply {
             setOnClickListener { openHotspotSettings() }
         })
+        home.addView(bigButton("Hotspot name & password (for QR auto-join)", Theme.CARD2).apply {
+            setTextColor(Theme.TEXT)
+            setOnClickListener { showHotspotInfoDialog() }
+        })
+        val tip = card()
+        tip.addView(label(
+            "For fastest speed: in hotspot settings choose 5 GHz band if your phone offers it, and keep phones close. " +
+            "Tip: many phone hotspots allow only 8–10 people. For a full 15, use home Wi-Fi or a small router. " +
+            "Bluetooth only helps friends find this party — keep the hotspot on for the music."
+        ))
+        home.addView(tip)
+        home.addView(bigButton("End party", Theme.BAD).apply {
+            setOnClickListener { showRolePicker() }
+        })
 
+        // ----- Party page: QR + people -----
+        val (partyScroll, party) = pageScroll()
+        headerRow(party, "Party", "Friends scan, join, listen")
         val info = card()
-        partyInfoView = label("", Theme.TEXT, 17f)
-        info.addView(partyInfoView)
-        qrView = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(210), dp(210)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(8); bottomMargin = dp(4)
-            }
+        val qrRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        info.addView(qrView)
-        info.addView(label("Friends can scan this QR code with their phone camera to join.", Theme.MUTED, 13f)
-            .apply { gravity = Gravity.CENTER })
-        col.addView(info)
-        val prefs = getSharedPreferences("syncmusic", MODE_PRIVATE)
-        val hsBox = card()
-        hsBox.addView(label("Your hotspot name & password (one time only)", Theme.TEXT, 15f))
-        hsBox.addView(label("Android does not let apps read these, so type them once — SyncMusic remembers them. " +
-            "Find them in Settings → Hotspot & tethering → Wi-Fi hotspot. Then friends who scan the QR " +
-            "join your hotspot automatically."))
-        val ssidInput = input("Hotspot name (SSID)", prefs.getString("hotspotSsid", "") ?: "")
-        val passInput = input("Hotspot password", prefs.getString("hotspotPass", "") ?: "")
-        hsBox.addView(ssidInput); hsBox.addView(passInput)
-        hsBox.addView(bigButton("Save hotspot info into QR code", Theme.ACCENT2).apply {
+        qrView = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(168), dp(168))
+            background = cardBg(android.graphics.Color.WHITE, 16f, this@MainActivity)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        qrRow.addView(qrView)
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(14) }
+        }
+        partyInfoView = label("", Theme.TEXT, 16f)
+        infoCol.addView(partyInfoView)
+        infoCol.addView(bigButton("Share party link", Theme.ACCENT2).apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+            ).apply { topMargin = dp(8); bottomMargin = dp(4) }
+            setOnClickListener { shareParty() }
+        })
+        infoCol.addView(bigButton("Copy code", Theme.CARD2).apply {
+            textSize = 14f; setTextColor(Theme.TEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+            ).apply { topMargin = dp(4); bottomMargin = dp(4) }
             setOnClickListener {
-                prefs.edit()
-                    .putString("hotspotSsid", ssidInput.text.toString().trim())
-                    .putString("hotspotPass", passInput.text.toString())
-                    .apply()
-                refreshHostPartyInfo(force = true)
-                setStatus("Saved ✓ The QR code now joins friends to your hotspot automatically.")
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("SyncMusic code", hostCode))
+                setStatus("Party code copied: $hostCode")
             }
         })
-        col.addView(hsBox)
+        qrRow.addView(infoCol)
+        info.addView(qrRow)
+        info.addView(label("Friends can scan this QR code with their phone camera to join.", Theme.MUTED, 13f)
+            .apply { gravity = Gravity.CENTER })
+        party.addView(info)
+
+        val people = card()
+        val peopleHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        peopleHead.addView(label("People in the party (15 slots)", Theme.TEXT, 16f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        radarView = RadarView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        }
+        peopleHead.addView(radarView)
+        people.addView(peopleHead)
+        slotGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        people.addView(slotGrid)
+        party.addView(people)
+
+        // ----- Player page -----
+        val (playerScroll, playerCol) = pageScroll()
+        headerRow(playerCol, "Player", "You control play for everyone")
+        val songBox = card()
+        fileView = label("No song picked yet", Theme.TEXT, 16f)
+        songBox.addView(fileView)
+        songBox.addView(bigButton("📂  Pick a song (from this phone)").apply {
+            setOnClickListener { pickSong() }
+        })
+        playerCol.addView(songBox)
+        val controls = card()
+        playerControls(controls, hostControls = true)
+        playerCol.addView(controls)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        playButton = bigButton("▶  Play").apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(60), 1f).apply { rightMargin = dp(6) }
+            setOnClickListener { hostPlay() }
+        }
+        row.addView(playButton)
+        row.addView(bigButton("⏸  Pause", Theme.WARN).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(60), 1f).apply { leftMargin = dp(6) }
+            setOnClickListener { hostPause() }
+        })
+        playerCol.addView(row)
+
+        buildShell(
+            listOf(homeScroll, partyScroll, playerScroll, lyricsPage(composer = true, engine = engine)),
+            PageNav.PARTY,
+            if (started) "Waiting for friends… turn on the hotspot and pick a song."
+            else "⚠ Party could not start. Close other music apps and reopen SyncMusic."
+        )
+        fabButton?.setOnClickListener { pickSong() }
         refreshHostPartyInfo(force = true)
+        renderSlots(engine.slots.map { it.copy() })
         // Gentle pulse so the QR draws the eye.
         qrView?.let { qv ->
             qrAnimator?.cancel()
-            qrAnimator = android.animation.ObjectAnimator.ofFloat(qv, "scaleX", 1f, 1.035f).apply {
+            qrAnimator = android.animation.ObjectAnimator.ofFloat(qv, "scaleX", 1f, 1.03f).apply {
                 duration = 900
                 repeatCount = android.animation.ValueAnimator.INFINITE
                 repeatMode = android.animation.ValueAnimator.REVERSE
@@ -401,98 +980,45 @@ class MainActivity : Activity() {
                 start()
             }
         }
-
-        val shareRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        shareRow.addView(bigButton("Share party link", Theme.CARD2).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(6) }
-            setOnClickListener { shareParty() }
-        })
-        shareRow.addView(bigButton("Copy code", Theme.CARD2).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(6) }
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("SyncMusic code", hostCode))
-                setStatus("Party code copied: $hostCode")
-            }
-        })
-        col.addView(shareRow)
-
-        statusView = label(
-            if (started) "Waiting for friends… turn on the hotspot and pick a song."
-            else "⚠ Party could not start. Close other music apps and reopen SyncMusic.",
-            Theme.WARN, 15f
-        )
-        col.addView(statusView)
-        fileView = label("No song picked yet")
-        col.addView(fileView)
-        col.addView(bigButton("📂  Pick a song (from this phone)").apply {
-            setOnClickListener {
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "audio/*"
-                }
-                startActivityForResult(intent, 42)
-            }
-        })
-
-        col.addView(label("People in the party (15 slots)", Theme.TEXT, 16f))
-        radarView = RadarView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-            }
-        }
-        col.addView(radarView)
-        slotGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(slotGrid)
-        renderSlots(engine.slots.map { it.copy() })
-
-        lyricCardView(col)
-        playerControls(col, hostControls = true)
-
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(bigButton("▶  Play").apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(60), 1f).apply { rightMargin = dp(6) }
-            setOnClickListener { hostPlay() }
-        })
-        row.addView(bigButton("⏸  Pause", Theme.WARN).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(60), 1f).apply { leftMargin = dp(6) }
-            setOnClickListener { hostPause() }
-        })
-        col.addView(row)
-
-        val composer = card()
-        composer.addView(label("Add a lyric / note card", Theme.TEXT, 16f))
-        val lyricText = input("Type a lyric line or a short note")
-        val lyricSec = input("Show at second (blank = current time)").apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-        }
-        composer.addView(lyricText); composer.addView(lyricSec)
-        val cardsLabel = label("")
-        composer.addView(bigButton("Add card and send to everyone", Theme.ACCENT2).apply {
-            setOnClickListener {
-                val text = lyricText.text.toString().trim()
-                if (text.isEmpty()) { setStatus("Type the card text first"); return@setOnClickListener }
-                val sec = lyricSec.text.toString().toLongOrNull()
-                val atMs = if (sec != null) sec * 1000 else player.positionMs
-                cards = (cards + LyricCard(atMs, text)).sortedBy { it.atMs }
-                engine.updateCards(cards)
-                lyricText.setText("")
-                cardsLabel.text = cards.joinToString("\n") { "${fmtTime(it.atMs)} — ${it.text}" }
-                setStatus("Card sent ✓")
-            }
-        })
-        composer.addView(cardsLabel)
-        col.addView(composer)
-
-        col.addView(label(
-            "Tip: many phone hotspots allow only 8–10 people. For a full 15, use home Wi-Fi or a small router. " +
-            "Bluetooth only helps friends find this party — keep the hotspot on for the music."
-        ))
-        col.addView(bigButton("End party", Theme.BAD).apply {
-            setOnClickListener { showRolePicker() }
-        })
-        showScreen(scroll)
     }
+
+    private fun pickSong() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+        }
+        startActivityForResult(intent, 42)
+    }
+
+    private fun showHotspotInfoDialog() {
+        val prefs = getSharedPreferences("syncmusic", MODE_PRIVATE)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        box.addView(label(
+            "Android does not let apps read these, so type them once — SyncMusic remembers them. " +
+            "Find them in Settings → Hotspot & tethering → Wi-Fi hotspot. Then friends who scan the QR " +
+            "join your hotspot automatically."
+        ))
+        val ssidInput = input("Hotspot name (SSID)", prefs.getString("hotspotSsid", "") ?: "")
+        val passInput = input("Hotspot password", prefs.getString("hotspotPass", "") ?: "")
+        box.addView(ssidInput); box.addView(passInput)
+        AlertDialog.Builder(this)
+            .setTitle("Your hotspot name & password")
+            .setView(box)
+            .setPositiveButton("Save into QR code") { _, _ ->
+                prefs.edit()
+                    .putString("hotspotSsid", ssidInput.text.toString().trim())
+                    .putString("hotspotPass", passInput.text.toString())
+                    .apply()
+                refreshHostPartyInfo(force = true)
+                setStatus("Saved ✓ The QR code now joins friends to your hotspot automatically.")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
 
     private fun refreshHostPartyInfo(force: Boolean = false) {
         val ip = NetUtil.localIps().firstOrNull()
@@ -557,20 +1083,21 @@ class MainActivity : Activity() {
             for (c in 0 until 3) {
                 val slot = slots[r * 3 + c]
                 val color = when (slot.status) {
-                    SlotStatus.EMPTY -> Theme.CARD
-                    SlotStatus.CONNECTED -> Theme.CARD2
-                    SlotStatus.DOWNLOADING -> Theme.WARN
+                    SlotStatus.EMPTY -> Theme.CARD2
+                    SlotStatus.CONNECTED -> 0xFFDCE9FF.toInt()
+                    SlotStatus.DOWNLOADING -> 0xFFFFE3C2.toInt()
                     SlotStatus.READY -> Theme.ACCENT
                     SlotStatus.PLAYING -> Theme.ACCENT2
-                    SlotStatus.DISCONNECTED -> Theme.BAD
+                    SlotStatus.DISCONNECTED -> 0xFFFFD9D9.toInt()
                 }
                 val tv = TextView(this).apply {
                     text = slot.label(); textSize = 12f
-                    setTextColor(if (slot.status == SlotStatus.DOWNLOADING) android.graphics.Color.BLACK else Theme.TEXT)
+                    setTextColor(if (slot.status == SlotStatus.READY || slot.status == SlotStatus.PLAYING) android.graphics.Color.WHITE else Theme.TEXT)
                     gravity = Gravity.CENTER
-                    background = cardBg(color, 10f, this@MainActivity)
+                    background = cardBg(color, 14f, this@MainActivity)
+                    elevation = dp(2).toFloat()
                     setPadding(dp(4), dp(8), dp(4), dp(8))
-                    layoutParams = LinearLayout.LayoutParams(0, dp(64), 1f).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply {
                         leftMargin = dp(3); rightMargin = dp(3); topMargin = dp(3); bottomMargin = dp(3)
                     }
                 }
@@ -591,9 +1118,30 @@ class MainActivity : Activity() {
     private fun hostPlay() {
         val engine = hostEngine ?: return
         if (!player.prepared) { setStatus("Pick a song first, then press Play"); return }
+        val loading = engine.loadingCount()
+        if (loading > 0) {
+            // Wait for everyone to fully load the song first (no stutter),
+            // unless the host explicitly forces play.
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Still loading…")
+                .setMessage("$loading friend(s) are still downloading/loading the song. " +
+                    "Wait until they show green \"Ready\" for clear, together playback.")
+                .setNegativeButton("Wait", null)
+                .setPositiveButton("Play anyway") { _, _ -> hostPlayNow() }
+                .show()
+            return
+        }
+        hostPlayNow()
+    }
+
+    private fun hostPlayNow() {
+        val engine = hostEngine ?: return
+        if (!player.prepared) return
         var pos = player.positionMs
         if (pos >= player.durationMs - 500) pos = 0
-        val startAt = System.currentTimeMillis() + 1500
+        // 2.5s pre-roll: every phone receives the start timestamp and
+        // begins at the same second, together.
+        val startAt = System.currentTimeMillis() + 2500
         playing = true; baseHostTimeMs = startAt; basePositionMs = pos
         engine.broadcastPlay(startAt, pos)
         player.playAt(startAt, pos)
@@ -615,7 +1163,7 @@ class MainActivity : Activity() {
     private fun hostSeek(positionMs: Long) {
         val engine = hostEngine ?: return
         if (!player.prepared) return
-        val at = System.currentTimeMillis() + 1200
+        val at = System.currentTimeMillis() + 1500
         val wasPlaying = player.isPlaying || playing
         baseHostTimeMs = at; basePositionMs = positionMs; playing = wasPlaying
         engine.broadcastSeek(at, positionMs, wasPlaying)
@@ -672,6 +1220,7 @@ class MainActivity : Activity() {
                             if (duration == 0L) duration = player.durationMs
                             val meta = FileMeta(name, dest.length(), hash, duration)
                             hostEngine?.setFile(dest, meta)
+                            currentSongName = name
                             fileView?.text = "🎵 $name (${dest.length() / 1024} KB, ${fmtTime(duration)})"
                             setStatus("Song sent to friends. When they show green \"Ready\", press Play.")
                         } else {
@@ -699,17 +1248,19 @@ class MainActivity : Activity() {
         cleanupSession()
         isHost = false
         inSession = true
-        val (scroll, col) = rootScroll()
-        col.addView(title("🎧 Join Party"))
-        stepCard(col, listOf(
-            "Connect this phone to the Host's hotspot (or the same Wi-Fi as the Host).",
-            "Tap your friend's party below when it appears — that's it.",
-            "No party shown? Scan the Host's QR code with your phone camera, or type the Host IP + party code below."
-        ))
 
+        // ----- Home page: join choices -----
+        val (homeScroll, home) = pageScroll()
+        headerRow(home, "Join Party", "You are a Listener")
+        tilesRow(home)
+        stepCard(home, listOf(
+            "Connect this phone to the Host's hotspot (or the same Wi-Fi).",
+            "Scan the Host QR code below — or tap the party on the Party page.",
+            "The song downloads, then plays together with everyone."
+        ))
         val nameInput = input("Your name", Build.MODEL ?: "Listener")
-        col.addView(nameInput)
-        col.addView(bigButton("📷  Scan Host QR Code").apply {
+        home.addView(nameInput)
+        home.addView(bigButton("📷  Scan Host QR Code").apply {
             setOnClickListener {
                 pendingName = nameInput.text.toString()
                 if (hasPerm(Manifest.permission.CAMERA)) {
@@ -720,69 +1271,71 @@ class MainActivity : Activity() {
                 }
             }
         })
-        stepsView = label("", Theme.ACCENT, 15f)
-        col.addView(stepsView)
+        val bt = card()
+        bt.addView(label(
+            "Bluetooth helps this phone find the party nearby. The music comes through the " +
+            "hotspot/Wi-Fi — Bluetooth alone is too slow to send a song to 15 phones, so keep Wi-Fi on."
+        ))
+        home.addView(bt)
+        home.addView(bigButton("Leave party", Theme.BAD).apply {
+            setOnClickListener { showRolePicker() }
+        })
 
+        // ----- Party page: search + join status -----
+        val (partyScroll, party) = pageScroll()
+        headerRow(party, "Party", "Nearby parties appear here")
+        val joinBox = card()
+        stepsView = label("", Theme.ACCENT, 15f)
+        joinBox.addView(stepsView)
         radarView = RadarView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
             }
         }
-        col.addView(radarView)
+        joinBox.addView(radarView)
         val searchLabel = label("Searching for nearby parties…", Theme.WARN, 15f)
             .apply { gravity = Gravity.CENTER }
-        col.addView(searchLabel)
+        joinBox.addView(searchLabel)
         val foundBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(foundBox)
-
-        statusView = label("Not joined yet", Theme.WARN, 15f)
-        col.addView(statusView)
-        fileView = label("")
-        col.addView(fileView)
+        joinBox.addView(foundBox)
         downloadBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progress = 0; visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(14)
-            ).apply { topMargin = dp(4); bottomMargin = dp(4) }
+            ).apply { topMargin = dp(6); bottomMargin = dp(6) }
         }
-        col.addView(downloadBar)
-
-        // Manual fallback (gateway IP prefilled: on a hotspot that IS the host)
-        col.addView(label("Join by typing (only if the party does not appear above)", Theme.TEXT, 15f))
-        val gateway = NetUtil.gatewayIp(this)
-        val ipInput = input("Host IP (e.g. 192.168.43.1)", prefill?.ip ?: gateway ?: "")
-        val codeInput = input("Party code (4 digits)", prefill?.code ?: "").apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-        }
-        col.addView(ipInput); col.addView(codeInput)
-        col.addView(bigButton("Join with IP + code", Theme.ACCENT2).apply {
-            setOnClickListener {
-                val ip = ipInput.text.toString().trim()
-                val code = codeInput.text.toString().trim()
-                if (ip.isEmpty() || code.isEmpty()) {
-                    setStatus("Both Host IP and party code are needed")
-                    return@setOnClickListener
-                }
-                joinParty(ip, Protocol.TCP_PORT, code, nameInput.text.toString())
-            }
-        })
-        col.addView(bigButton("🔎  Search again", Theme.CARD2).apply {
+        joinBox.addView(downloadBar)
+        party.addView(joinBox)
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(bigButton("🔎  Search again", Theme.ACCENT2).apply {
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { rightMargin = dp(6) }
             setOnClickListener {
                 requestSessionPermissions()
                 startPartySearch(foundBox, searchLabel, nameInput)
             }
         })
-        col.addView(label(
-            "Bluetooth helps this phone find the party nearby. The music comes through the " +
-            "hotspot/Wi-Fi — Bluetooth alone is too slow to send a song to 15 phones, so keep Wi-Fi on."
-        ))
+        btnRow.addView(bigButton("Type IP + code", Theme.CARD2).apply {
+            textSize = 15f; setTextColor(Theme.TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { leftMargin = dp(6) }
+            setOnClickListener { showManualJoinDialog(prefill, nameInput) }
+        })
+        party.addView(btnRow)
 
-        lyricCardView(col)
-        playerControls(col, hostControls = false)
-
-        col.addView(label("Fine-tune sync (only for your phone)", Theme.TEXT, 15f))
+        // ----- Player page -----
+        val (playerScroll, playerCol) = pageScroll()
+        headerRow(playerCol, "Player", "Host controls play for everyone")
+        val songBox = card()
+        fileView = label("Waiting for the Host's song…", Theme.TEXT, 16f)
+        songBox.addView(fileView)
+        playerCol.addView(songBox)
+        val controls = card()
+        playerControls(controls, hostControls = false)
+        playerCol.addView(controls)
+        val offsetBox = card()
+        offsetBox.addView(label("Fine-tune sync (only for your phone)", Theme.TEXT, 15f))
         val offsetLabel = label("Offset: ${manualOffsetMs}ms")
-        col.addView(offsetLabel)
+        offsetBox.addView(offsetLabel)
         val offsetBar = SeekBar(this).apply {
             max = 100
             progress = ((manualOffsetMs / 10) + 50).toInt().coerceIn(0, 100)
@@ -797,18 +1350,48 @@ class MainActivity : Activity() {
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        col.addView(offsetBar)
-        col.addView(label("If you hear an echo, move the slider slowly until the sound becomes one."))
+        offsetBox.addView(offsetBar)
+        offsetBox.addView(label("If you hear an echo, move the slider slowly until the sound becomes one."))
+        playerCol.addView(offsetBox)
 
-        col.addView(bigButton("Leave party", Theme.BAD).apply {
-            setOnClickListener { showRolePicker() }
-        })
-        showScreen(scroll)
-
+        buildShell(
+            listOf(homeScroll, partyScroll, playerScroll, lyricsPage(composer = false, engine = null)),
+            PageNav.PARTY,
+            "Not joined yet — scan the QR or tap a party"
+        )
+        fabButton?.setOnClickListener { selectPage(PageNav.HOME) }
         startPartySearch(foundBox, searchLabel, nameInput)
         if (prefill != null) {
             startJoinFlow(prefill, nameInput.text.toString())
         }
+    }
+
+    private fun showManualJoinDialog(prefill: Protocol.JoinInfo?, nameInput: EditText) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        box.addView(label("Only needed if the party does not appear on the Party page."))
+        val gateway = NetUtil.gatewayIp(this)
+        val ipInput = input("Host IP (e.g. 192.168.43.1)", prefill?.ip ?: gateway ?: "")
+        val codeInput = input("Party code (4 digits)", prefill?.code ?: "").apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        box.addView(ipInput); box.addView(codeInput)
+        AlertDialog.Builder(this)
+            .setTitle("Join with IP + code")
+            .setView(box)
+            .setPositiveButton("Join") { _, _ ->
+                val ip = ipInput.text.toString().trim()
+                val code = codeInput.text.toString().trim()
+                if (ip.isEmpty() || code.isEmpty()) {
+                    setStatus("Both Host IP and party code are needed")
+                } else {
+                    joinParty(ip, Protocol.TCP_PORT, code, nameInput.text.toString())
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun startPartySearch(foundBox: LinearLayout, searchLabel: TextView, nameInput: EditText) {
@@ -918,6 +1501,14 @@ class MainActivity : Activity() {
                     setSteps(2)
                     setStatus("Joined ✓ You are in slot $slot. The song downloads when the Host picks it — stay on this screen.")
                 }
+                override fun onSongLoading(meta: FileMeta) {
+                    listenerSongReady = false
+                    handler.post {
+                        downloadBar?.visibility = View.VISIBLE
+                        downloadBar?.progress = 0
+                    }
+                    setStatus("Loading song… please wait")
+                }
                 override fun onDownloadProgress(pct: Int) {
                     handler.post {
                         downloadBar?.visibility = if (pct in 1..99) View.VISIBLE else View.GONE
@@ -926,13 +1517,33 @@ class MainActivity : Activity() {
                     if (pct < 100) setStatus("Downloading song… $pct%")
                 }
                 override fun onFileReady(file: File, meta: FileMeta) {
+                    // File fully downloaded + verified. Now load/prime the
+                    // player; only after that are we READY.
+                    setStatus("Loading song…")
                     handler.post {
                         player.prepareFile(file) { ok ->
                             if (ok) {
+                                listenerSongReady = true
+                                currentSongName = meta.name
                                 fileView?.text = "🎵 ${meta.name} (${fmtTime(meta.durationMs)})"
                                 setSteps(3)
-                                setStatus("Ready ✓ The song will play together when the Host presses Play.")
+                                downloadBar?.visibility = View.GONE
+                                setStatus("Ready ✓ Song fully loaded. It will play together when the Host presses Play.")
                                 listenerEngine?.sendReady()
+                                // Host already pressed Play while we loaded:
+                                // start now at the current position, once.
+                                val pending = pendingPlay
+                                pendingPlay = null
+                                val le = listenerEngine
+                                if (pending != null && playing && le != null) {
+                                    val hostNow = le.clock.hostNowMs()
+                                    val posNow = Drift.expectedPosition(
+                                        pending.second, pending.first, hostNow, manualOffsetMs)
+                                    playStartedLocalMs = System.currentTimeMillis()
+                                    lastPlayStartedLocalMs = playStartedLocalMs
+                                    player.playAt(System.currentTimeMillis() + 300, posNow)
+                                    setStatus("▶ Playing together")
+                                }
                             } else {
                                 setStatus("⚠ Song can't be played on this phone — ask the Host for another file (MP3)")
                             }
@@ -943,6 +1554,18 @@ class MainActivity : Activity() {
                     val le = listenerEngine ?: return
                     playing = true; baseHostTimeMs = hostTimeMs; basePositionMs = positionMs
                     handler.post {
+                        if (!listenerSongReady || !player.prepared) {
+                            // Never start before the song is fully loaded.
+                            pendingPlay = hostTimeMs to positionMs
+                            setStatus("Loading song… will join as soon as it is ready")
+                            return@post
+                        }
+                        // Ignore duplicate PLAY (e.g. host late-join resend
+                        // right after our own pending start).
+                        val now = System.currentTimeMillis()
+                        if (player.isPlaying && now - lastPlayStartedLocalMs < 3000) return@post
+                        lastPlayStartedLocalMs = now
+                        playStartedLocalMs = le.clock.toLocalTimeMs(hostTimeMs)
                         player.playAt(le.clock.toLocalTimeMs(hostTimeMs), positionMs + manualOffsetMs)
                         setSteps(3)
                         setStatus("▶ Playing together")
@@ -950,7 +1573,8 @@ class MainActivity : Activity() {
                 }
                 override fun onPauseAt(hostTimeMs: Long, positionMs: Long) {
                     val le = listenerEngine ?: return
-                    playing = false; baseHostTimeMs = hostTimeMs; basePositionMs = positionMs
+                    playing = false; pendingPlay = null
+                    baseHostTimeMs = hostTimeMs; basePositionMs = positionMs
                     handler.post {
                         player.pauseAt(le.clock.toLocalTimeMs(hostTimeMs))
                         setStatus("⏸ Paused by Host")
@@ -960,12 +1584,18 @@ class MainActivity : Activity() {
                     val le = listenerEngine ?: return
                     playing = isPlaying; baseHostTimeMs = hostTimeMs; basePositionMs = positionMs
                     handler.post {
-                        if (isPlaying) player.playAt(le.clock.toLocalTimeMs(hostTimeMs), positionMs + manualOffsetMs)
-                        else player.seekTo(positionMs)
+                        if (isPlaying && (!listenerSongReady || !player.prepared)) {
+                            pendingPlay = hostTimeMs to positionMs
+                        } else if (isPlaying) {
+                            playStartedLocalMs = le.clock.toLocalTimeMs(hostTimeMs)
+                            lastPlayStartedLocalMs = System.currentTimeMillis()
+                            player.playAt(le.clock.toLocalTimeMs(hostTimeMs), positionMs + manualOffsetMs)
+                        } else player.seekTo(positionMs)
                     }
                 }
                 override fun onCards(newCards: List<LyricCard>) {
                     cards = newCards; shownCardText = null
+                    handler.post { refreshCardsList() }
                 }
                 override fun onDisconnected(reason: String) {
                     playing = false
