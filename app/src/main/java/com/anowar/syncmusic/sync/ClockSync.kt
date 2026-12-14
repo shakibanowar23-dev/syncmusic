@@ -36,15 +36,22 @@ enum class DriftAction { NONE, SPEED_UP, SLOW_DOWN, SEEK }
 
 /** Pure drift-correction decision, unit-tested. driftMs = expected - actual. */
 object Drift {
+    // Wide deadband + gentle nudges: the old 25ms/120ms thresholds with a
+    // check every 500ms caused constant speed toggles and hard seeks on
+    // real phones (clock jitter + position granularity) = audible stutter.
+    // Within 80ms nobody hears a difference; speed nudges of 0.5% are
+    // inaudible; hard seek only when clearly out of sync.
+    const val DEADBAND_MS = 80L
+    const val SEEK_MS = 350L
     fun decide(driftMs: Long): DriftAction = when {
-        abs(driftMs) <= 25 -> DriftAction.NONE
-        abs(driftMs) <= 120 -> if (driftMs > 0) DriftAction.SPEED_UP else DriftAction.SLOW_DOWN
+        abs(driftMs) <= DEADBAND_MS -> DriftAction.NONE
+        abs(driftMs) <= SEEK_MS -> if (driftMs > 0) DriftAction.SPEED_UP else DriftAction.SLOW_DOWN
         else -> DriftAction.SEEK
     }
 
     fun speedFor(action: DriftAction): Float = when (action) {
-        DriftAction.SPEED_UP -> 1.01f
-        DriftAction.SLOW_DOWN -> 0.99f
+        DriftAction.SPEED_UP -> 1.005f
+        DriftAction.SLOW_DOWN -> 0.995f
         else -> 1.0f
     }
 
