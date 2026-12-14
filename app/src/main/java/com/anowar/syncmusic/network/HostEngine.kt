@@ -138,6 +138,12 @@ class HostEngine(
         clients.keys.count { slots[it - 1].status == SlotStatus.READY || slots[it - 1].status == SlotStatus.PLAYING }
     }
     fun clientCount(): Int = synchronized(clients) { clients.size }
+
+    /** Host nudges one listener's timing balance by deltaMs (tap their slot). */
+    fun sendNudge(slot: Int, deltaMs: Long) {
+        val c = synchronized(clients) { clients[slot] } ?: return
+        sendTo(c, Protocol.msg("NUDGE").put("deltaMs", deltaMs))
+    }
     /** Connected friends whose song is not fully loaded yet. */
     fun loadingCount(): Int = synchronized(clients) {
         clients.keys.count {
@@ -244,6 +250,23 @@ class HostEngine(
                             val now = System.currentTimeMillis()
                             val pos = basePositionMs + (now + 1500 - baseHostTimeMs)
                             sendTo(client, Protocol.msg("PLAY_AT").put("hostTime", now + 1500).put("positionMs", pos))
+                        }
+                    }
+                    "SYNC_REPORT" -> {
+                        val st = slots[slot - 1]
+                        val jitter = o.optLong("jitterMs", -1)
+                        val rtt = o.optLong("rttMs", -1)
+                        val balance = o.optLong("balanceMs", 0)
+                        // Only repaint the grid when something visibly changed.
+                        if (kotlin.math.abs(jitter - st.syncJitterMs) >= 5 ||
+                            kotlin.math.abs(rtt - st.syncRttMs) >= 20 ||
+                            balance != st.balanceMs) {
+                            st.syncJitterMs = jitter; st.syncRttMs = rtt
+                            st.balanceMs = balance
+                            notifySlots()
+                        } else {
+                            st.syncJitterMs = jitter; st.syncRttMs = rtt
+                            st.balanceMs = balance
                         }
                     }
                     "BYE" -> break
