@@ -38,14 +38,18 @@ class SyncTest {
 
     @Test
     fun driftDecisions() {
+        // Wide deadband: small drift must NOT touch playback (stutter fix).
         assertEquals(DriftAction.NONE, Drift.decide(0))
-        assertEquals(DriftAction.NONE, Drift.decide(25))
-        assertEquals(DriftAction.NONE, Drift.decide(-25))
-        assertEquals(DriftAction.SPEED_UP, Drift.decide(26))
-        assertEquals(DriftAction.SPEED_UP, Drift.decide(120))
-        assertEquals(DriftAction.SLOW_DOWN, Drift.decide(-60))
-        assertEquals(DriftAction.SEEK, Drift.decide(121))
+        assertEquals(DriftAction.NONE, Drift.decide(80))
+        assertEquals(DriftAction.NONE, Drift.decide(-80))
+        assertEquals(DriftAction.SPEED_UP, Drift.decide(81))
+        assertEquals(DriftAction.SPEED_UP, Drift.decide(350))
+        assertEquals(DriftAction.SLOW_DOWN, Drift.decide(-200))
+        assertEquals(DriftAction.SEEK, Drift.decide(351))
         assertEquals(DriftAction.SEEK, Drift.decide(-500))
+        // Gentle nudges only.
+        assertEquals(1.005f, Drift.speedFor(DriftAction.SPEED_UP))
+        assertEquals(0.995f, Drift.speedFor(DriftAction.SLOW_DOWN))
     }
 
     @Test
