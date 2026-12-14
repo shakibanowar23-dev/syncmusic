@@ -109,3 +109,12 @@ confirm before publishing.)*
   refinement during playback; listeners report timing health, host slots
   show ±ms jitter and the host can tap a friend's slot to nudge their
   balance ±10 ms remotely.
+
+## Version 0.4.2
+- Fullscreen/insets fix: targetSdk 35 forces edge-to-edge drawing, so the
+  header was sliding under the status bar (battery/charging icons over the
+  app) and the bottom navigation under the system navigation bar. The root
+  view now pads itself by the status-bar / navigation-bar / display-cutout
+  insets (and lifts above the keyboard) on every page and in the QR scanner,
+  API 26+ through current Android, gesture or 3-button navigation. Bar
+  colours match the app background; no content hides under the system bars.

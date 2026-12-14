@@ -16,7 +16,7 @@ JUNIT = f"{POM}/deps/junit-platform-console-standalone-1.10.2.jar"
 KS = os.path.expanduser("~/workspace/apk-smooth/tools/smooth.keystore")
 APP = f"{ROOT}/app/src/main"
 BUILD = f"{ROOT}/build"
-OUT = os.path.expanduser("~/workspace/your_files/SyncMusic-v41.apk")
+OUT = os.path.expanduser("~/workspace/your_files/SyncMusic-v42.apk")
 OUT_COPY = os.path.expanduser("~/workspace/your_files/SyncMusic-MVP.apk")
 JAVA_HOME = os.path.expanduser("~/workspace/tools/jdk/jdk-21.0.13.1+2")
 ENV = dict(os.environ, JAVA_HOME=JAVA_HOME, PATH=f"{JAVA_HOME}/bin:" + os.environ["PATH"])
@@ -41,6 +41,7 @@ def main():
                 f"{APP}/java/com/anowar/syncmusic/network/Protocol.kt",
                 f"{APP}/java/com/anowar/syncmusic/ui/QrCode.kt",
                 f"{APP}/java/com/anowar/syncmusic/ui/PageNav.kt",
+                f"{APP}/java/com/anowar/syncmusic/ui/SystemInsets.kt",
                 f"{APP}/java/com/anowar/syncmusic/player/Amplifier.kt"] + \
                glob.glob(f"{ROOT}/app/src/test/java/**/*.kt", recursive=True)
         run([KOTLINC, "-jvm-target", "17", "-classpath", f"{JUNIT}:{ANDROID_JAR}:{ZXING}", "-d", tout] + srcs)
@@ -55,7 +56,7 @@ def main():
         run([AAPT2, "link", "-o", f"{BUILD}/resources.apk", "-I", ANDROID_JAR,
              "--manifest", f"{APP}/AndroidManifest.xml",
              "--min-sdk-version", "26", "--target-sdk-version", "35",
-             "--version-code", "7", "--version-name", "0.4.1"] + flats)
+             "--version-code", "8", "--version-name", "0.4.2"] + flats)
 
         classes = f"{BUILD}/classes"; shutil.rmtree(classes, ignore_errors=True); os.makedirs(classes)
         srcs = glob.glob(f"{APP}/java/**/*.kt", recursive=True)
